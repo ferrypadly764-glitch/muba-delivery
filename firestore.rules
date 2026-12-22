@@ -1,0 +1,1286 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // -------------------------------------------------------------------------
+    // Global Default-Deny Safety Net
+    // -------------------------------------------------------------------------
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // -------------------------------------------------------------------------
+    // Clean Global Helpers
+    // -------------------------------------------------------------------------
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn()
+        && (
+          request.auth.uid == 'K8hxqkCipMesRtmEc0J6RFKh06Z2'
+          || (request.auth.token.email is string && request.auth.token.email.lower() == 'ferrypadly764@gmail.com')
+          || (
+            'email_verified' in request.auth.token
+            && request.auth.token.email_verified == true
+          )
+        );
+    }
+
+    function isSuperAdmin() {
+      return isSignedIn()
+        && (
+          request.auth.uid == 'K8hxqkCipMesRtmEc0J6RFKh06Z2'
+          || (
+            'email' in request.auth.token
+            && request.auth.token.email is string
+            && (
+              request.auth.token.email == 'ferrypadly764@gmail.com'
+              || request.auth.token.email.lower() == 'ferrypadly764@gmail.com'
+            )
+          )
+        );
+    }
+
+    function isAdmin() {
+      return isSuperAdmin()
+        || (isVerifiedUser()
+          && exists(/databases/$(database)/documents/admins/$(request.auth.uid)));
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidId(id) {
+      return id is string
+        && id.size() >= 1
+        && id.size() <= 128
+        && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidNonEmptyStr(val, maxLen) {
+      return val is string && val.size() >= 1 && val.size() <= maxLen;
+    }
+
+    function isValidOptionalStr(val, maxLen) {
+      return val is string && val.size() <= maxLen;
+    }
+
+    function isValidLat(val) {
+      return val is number && val >= -90 && val <= 90;
+    }
+
+    function isValidLng(val) {
+      return val is number && val >= -180 && val <= 180;
+    }
+
+    function isWithinIndonesiaLat(val) {
+      return val is number && val >= -11 && val <= 6;
+    }
+
+    function isWithinIndonesiaLng(val) {
+      return val is number && val >= 95 && val <= 141;
+    }
+
+    function isValidNationalRouteAndFare(data) {
+      return data.distanceKm is number
+        && data.distanceKm >= 0.1
+        && data.distanceKm <= 100
+        && (!('distanceKM' in data) || (data.distanceKM is number && data.distanceKM >= 0.1 && data.distanceKM <= 100))
+        && data.fareAmount is number
+        && data.fareAmount >= 5000
+        && data.fareAmount <= 204000
+        && (!('price' in data) || (data.price is number && data.price == data.fareAmount))
+        && (
+          (data.distanceKm <= 1 && data.fareAmount <= 5000)
+          || (data.distanceKm > 1 && data.distanceKm <= 1.5 && data.fareAmount <= 7000)
+          || (data.distanceKm > 1.5 && data.distanceKm <= 2 && data.fareAmount <= 8000)
+          || (data.distanceKm > 2 && data.fareAmount <= 8000 + ((data.distanceKm - 2) + 1) * 2000)
+        );
+    }
+
+    function isValidSkippedUidList(uids) {
+      return uids is list
+        && uids.size() <= 25
+        && (uids.size() == 0 || isValidId(uids[0]));
+    }
+
+    // -------------------------------------------------------------------------
+    // Validation Blueprints
+    // -------------------------------------------------------------------------
+    function isValidAdminUser(data, adminUid) {
+      return data.keys().hasAll(['uid', 'email', 'role', 'createdAt'])
+        && data.keys().hasOnly(['uid', 'email', 'role', 'createdAt'])
+        && isValidId(data.uid)
+        && data.uid == adminUid
+        && isValidNonEmptyStr(data.email, 200)
+        && data.role == 'admin'
+        && data.createdAt == request.time;
+    }
+
+    function isValidLandmarkList(items) {
+      return items is list
+        && items.size() <= 50
+        && (items.size() == 0 || (
+          items[0] is map
+          && items[0].keys().hasAll(['name', 'area', 'lat', 'lng'])
+          && items[0].keys().hasOnly(['name', 'area', 'lat', 'lng'])
+          && isValidNonEmptyStr(items[0].name, 120)
+          && isValidNonEmptyStr(items[0].area, 120)
+          && isWithinIndonesiaLat(items[0].lat)
+          && isWithinIndonesiaLng(items[0].lng)
+        ));
+    }
+
+    function isValidFoodMenuList(items) {
+      return items is list
+        && items.size() <= 50
+        && (items.size() == 0 || (
+          items[0] is map
+          && items[0].keys().hasAll(['id', 'name', 'category', 'price', 'description'])
+          && items[0].keys().hasOnly([
+            'id', 'name', 'category', 'price', 'description',
+            'imageUrl', 'storeName', 'location'
+          ])
+          && isValidNonEmptyStr(items[0].id, 80)
+          && isValidNonEmptyStr(items[0].name, 140)
+          && isValidNonEmptyStr(items[0].category, 80)
+          && items[0].price is number && items[0].price >= 0
+          && isValidOptionalStr(items[0].description, 500)
+          && (!('imageUrl' in items[0]) || isValidOptionalStr(items[0].imageUrl, 500))
+          && (!('storeName' in items[0]) || isValidOptionalStr(items[0].storeName, 140))
+          && (!('location' in items[0]) || items[0].location is map)
+        ));
+    }
+
+    function isValidAppSetting(data) {
+      return data.keys().hasAll([
+          'appName', 'regionLabel', 'heroTitle', 'heroSubtitle',
+          'adminDanaNumber', 'adminBriBankName', 'adminBriAccountNumber',
+          'adminName', 'adminRole',
+          'baseFare0To3Km', 'extraFarePerKm',
+          'foodBaseFare0To3Km', 'foodExtraFarePerKm',
+          'deliveryBaseFare0To3Km', 'deliveryExtraFarePerKm',
+          'feeTier1Max3Km', 'feeTier2Max7Km',
+          'feeTier3Under12Km', 'feeTier4Above12Km',
+          'updatedByUid', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'appName', 'regionLabel', 'heroTitle', 'heroSubtitle',
+          'logoUrl', 'qrisImageUrl',
+          'adminDanaNumber', 'adminBriBankName', 'adminBriAccountNumber',
+          'adminName', 'adminRole',
+          'baseFare0To3Km', 'extraFarePerKm',
+          'foodBaseFare0To3Km', 'foodExtraFarePerKm',
+          'deliveryBaseFare0To3Km', 'deliveryExtraFarePerKm',
+          'feeTier1Max3Km', 'feeTier2Max7Km',
+          'feeTier3Under12Km', 'feeTier4Above12Km',
+          'serviceFee0To2Km', 'serviceFee2To3_5Km',
+          'serviceFee3_5To5_8Km', 'serviceFee5_8To14Km',
+          'serviceFee14To17Km', 'serviceFee17To18_6Km',
+          'serviceFeeAbove18_6Km',
+          'landmarks', 'foodMenu',
+          'updatedByUid', 'updatedAt'
+        ])
+        && isValidNonEmptyStr(data.appName, 60)
+        && isValidNonEmptyStr(data.regionLabel, 120)
+        && isValidNonEmptyStr(data.heroTitle, 140)
+        && isValidNonEmptyStr(data.heroSubtitle, 400)
+        && (!('logoUrl' in data) || isValidOptionalStr(data.logoUrl, 500))
+        && (!('qrisImageUrl' in data) || isValidOptionalStr(data.qrisImageUrl, 500))
+        && isValidNonEmptyStr(data.adminDanaNumber, 32)
+        && isValidNonEmptyStr(data.adminBriBankName, 32)
+        && isValidNonEmptyStr(data.adminBriAccountNumber, 40)
+        && isValidNonEmptyStr(data.adminName, 80)
+        && isValidNonEmptyStr(data.adminRole, 60)
+        && data.baseFare0To3Km is number && data.baseFare0To3Km >= 0
+        && data.extraFarePerKm is number && data.extraFarePerKm >= 0
+        && data.foodBaseFare0To3Km is number && data.foodBaseFare0To3Km >= 0
+        && data.foodExtraFarePerKm is number && data.foodExtraFarePerKm >= 0
+        && data.deliveryBaseFare0To3Km is number && data.deliveryBaseFare0To3Km >= 0
+        && data.deliveryExtraFarePerKm is number && data.deliveryExtraFarePerKm >= 0
+        && data.feeTier1Max3Km is number && data.feeTier1Max3Km >= 0
+        && data.feeTier2Max7Km is number && data.feeTier2Max7Km >= 0
+        && data.feeTier3Under12Km is number && data.feeTier3Under12Km >= 0
+        && data.feeTier4Above12Km is number && data.feeTier4Above12Km >= 0
+        && (!('serviceFee0To2Km' in data) || (data.serviceFee0To2Km is number && data.serviceFee0To2Km >= 0))
+        && (!('serviceFee2To3_5Km' in data) || (data.serviceFee2To3_5Km is number && data.serviceFee2To3_5Km >= 0))
+        && (!('serviceFee3_5To5_8Km' in data) || (data.serviceFee3_5To5_8Km is number && data.serviceFee3_5To5_8Km >= 0))
+        && (!('serviceFee5_8To14Km' in data) || (data.serviceFee5_8To14Km is number && data.serviceFee5_8To14Km >= 0))
+        && (!('serviceFee14To17Km' in data) || (data.serviceFee14To17Km is number && data.serviceFee14To17Km >= 0))
+        && (!('serviceFee17To18_6Km' in data) || (data.serviceFee17To18_6Km is number && data.serviceFee17To18_6Km >= 0))
+        && (!('serviceFeeAbove18_6Km' in data) || (data.serviceFeeAbove18_6Km is number && data.serviceFeeAbove18_6Km >= 0))
+        && (!('landmarks' in data) || isValidLandmarkList(data.landmarks))
+        && (!('foodMenu' in data) || isValidFoodMenuList(data.foodMenu))
+        && isValidId(data.updatedByUid)
+        && data.updatedByUid == request.auth.uid
+        && data.updatedAt == request.time;
+    }
+
+    function isValidUserProfile(data, userId) {
+      return data.keys().hasAll(['uid', 'displayName', 'role', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly([
+          'uid', 'fullName', 'displayName', 'birthPlaceDate', 'phone', 'email',
+          'plateNumber', 'motorName', 'motorColor', 'selfiePhotoUrl',
+          'photoUrl', 'vehiclePhotoUrl', 'address',
+          'role', 'statusUser', 'accountStatus', 'isBlocked', 'registeredAt',
+          'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.uid)
+        && data.uid == userId
+        && isValidNonEmptyStr(data.displayName, 120)
+        && (!('fullName' in data) || isValidOptionalStr(data.fullName, 120))
+        && (!('birthPlaceDate' in data) || isValidOptionalStr(data.birthPlaceDate, 160))
+        && (!('phone' in data) || isValidOptionalStr(data.phone, 32))
+        && (!('email' in data) || isValidOptionalStr(data.email, 200))
+        && (!('plateNumber' in data) || isValidOptionalStr(data.plateNumber, 32))
+        && (!('motorName' in data) || isValidOptionalStr(data.motorName, 80))
+        && (!('motorColor' in data) || isValidOptionalStr(data.motorColor, 60))
+        && (!('selfiePhotoUrl' in data) || isValidOptionalStr(data.selfiePhotoUrl, 350000))
+        && (!('photoUrl' in data) || isValidOptionalStr(data.photoUrl, 1000))
+        && (!('vehiclePhotoUrl' in data) || isValidOptionalStr(data.vehiclePhotoUrl, 1000))
+        && (!('address' in data) || isValidOptionalStr(data.address, 300))
+        && (data.role == 'customer' || data.role == 'driver')
+        && (!('statusUser' in data) || (data.statusUser == 'customer' || data.statusUser == 'driver'))
+        && (!('accountStatus' in data) || (data.accountStatus == 'active' || data.accountStatus == 'blocked_permanent'))
+        && (!('isBlocked' in data) || data.isBlocked is bool)
+        && (!('registeredAt' in data) || isValidOptionalStr(data.registeredAt, 40))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidUserPrivateInfo(data, userId) {
+      return data.keys().hasAll(['uid', 'email', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'email', 'phone', 'savedAddress', 'updatedAt'])
+        && isValidId(data.uid)
+        && data.uid == userId
+        && isValidNonEmptyStr(data.email, 200)
+        && (!('phone' in data) || isValidOptionalStr(data.phone, 32))
+        && (!('savedAddress' in data) || isValidOptionalStr(data.savedAddress, 300))
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidSavedLocation(data, userId, locationId) {
+      return data.keys().hasAll(['id', 'uid', 'label', 'address', 'lat', 'lng', 'kind', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'uid', 'label', 'address', 'lat', 'lng', 'kind', 'createdAt', 'updatedAt'])
+        && isValidId(data.id)
+        && data.id == locationId
+        && isValidId(data.uid)
+        && data.uid == userId
+        && isValidNonEmptyStr(data.label, 60)
+        && isValidNonEmptyStr(data.address, 300)
+        && isWithinIndonesiaLat(data.lat)
+        && isWithinIndonesiaLng(data.lng)
+        && (data.kind == 'pickup' || data.kind == 'destination' || data.kind == 'both')
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidFoodItemList(items) {
+      return items is list
+        && items.size() <= 20
+        && (items.size() == 0 || (
+          items[0] is map
+          && items[0].keys().hasAll(['id', 'name', 'price', 'quantity'])
+          && items[0].keys().hasOnly(['id', 'name', 'price', 'quantity', 'storeName'])
+          && isValidNonEmptyStr(items[0].id, 80)
+          && isValidNonEmptyStr(items[0].name, 140)
+          && items[0].price is number && items[0].price >= 0
+          && items[0].quantity is number && items[0].quantity >= 1 && items[0].quantity <= 100
+          && (!('storeName' in items[0]) || isValidOptionalStr(items[0].storeName, 120))
+        ));
+    }
+
+    function isValidOrderRecord(data, orderId) {
+      return data.keys().hasAll([
+          'id', 'orderCode', 'customerUid', 'driverUid', 'driverName', 'driverPhone',
+          'serviceType', 'cityName', 'customerName',
+          'pickupAddress', 'destinationAddress', 'distanceKm',
+          'fareAmount', 'foodItems', 'foodTotalAmount',
+          'serviceFeeAmount', 'serviceFeePaid',
+          'paymentMethod', 'paymentProofStatus',
+          'mencariPesan', 'status', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'orderCode', 'customerUid', 'customerId', 'driverUid', 'driverId',
+          'driverName', 'driverPhone',
+          'serviceType', 'cityName', 'customerName', 'customerPhone',
+          'pickupAddress', 'destinationAddress', 'destAddress',
+          'pickupLat', 'pickupLng', 'destLat', 'destLng',
+          'customerLat', 'customerLng',
+          'driverAcceptLat', 'driverAcceptLng', 'driverDistanceMeters',
+          'distanceKm', 'distanceKM', 'distanceSource', 'mapyangdipakai', 'mapProvider', 'measurementId', 'distanceProof',
+          'fareAmount', 'price', 'priceLocked',
+          'foodItems', 'foodTotalAmount',
+          'deliveryNote', 'serviceFeeAmount', 'serviceFeePaid',
+          'paymentMethod', 'paymentProofStatus',
+          'mencariPesan', 'status', 'createdAt', 'updatedAt', 'acceptedAt', 'completedAt',
+          'cancelledAt', 'cancelReason'
+        ])
+        && isValidId(data.id)
+        && data.id == orderId
+        && isValidNonEmptyStr(data.orderCode, 32)
+        && isValidId(data.customerUid)
+        && (!('customerId' in data) || isValidOptionalStr(data.customerId, 128))
+        && data.driverUid is string && data.driverUid.size() <= 128
+        && (!('driverId' in data) || data.driverId == null || isValidOptionalStr(data.driverId, 128))
+        && isValidOptionalStr(data.driverName, 100)
+        && isValidOptionalStr(data.driverPhone, 32)
+        && (data.serviceType == 'BIKE' || data.serviceType == 'GO FOOD' || data.serviceType == 'DELIVERY')
+        && isValidNonEmptyStr(data.cityName, 100)
+        && isValidNonEmptyStr(data.customerName, 100)
+        && (!('customerPhone' in data) || isValidOptionalStr(data.customerPhone, 32))
+        && isValidNonEmptyStr(data.pickupAddress, 300)
+        && isValidNonEmptyStr(data.destinationAddress, 300)
+        && (!('destAddress' in data) || isValidOptionalStr(data.destAddress, 300))
+        && (!('pickupLat' in data) || isWithinIndonesiaLat(data.pickupLat))
+        && (!('pickupLng' in data) || isWithinIndonesiaLng(data.pickupLng))
+        && (!('destLat' in data) || isWithinIndonesiaLat(data.destLat))
+        && (!('destLng' in data) || isWithinIndonesiaLng(data.destLng))
+        && (!('customerLat' in data) || isWithinIndonesiaLat(data.customerLat))
+        && (!('customerLng' in data) || isWithinIndonesiaLng(data.customerLng))
+        && (!('driverAcceptLat' in data) || isWithinIndonesiaLat(data.driverAcceptLat))
+        && (!('driverAcceptLng' in data) || isWithinIndonesiaLng(data.driverAcceptLng))
+        && (!('driverDistanceMeters' in data) || (data.driverDistanceMeters is number && data.driverDistanceMeters >= 0))
+        && data.distanceKm is number && data.distanceKm >= 0
+        && (!('distanceKM' in data) || (data.distanceKM is number && data.distanceKM >= 0))
+        && (!('distanceSource' in data) || isValidOptionalStr(data.distanceSource, 64))
+        && (!('mapyangdipakai' in data) || data.mapyangdipakai == 'osm' || data.mapyangdipakai == 'Google')
+        && (!('mapProvider' in data) || data.mapProvider == 'osm' || data.mapProvider == 'Google')
+        && (!('measurementId' in data) || isValidOptionalStr(data.measurementId, 128))
+        && (!('distanceProof' in data) || isValidOptionalStr(data.distanceProof, 128))
+        && data.fareAmount is number && data.fareAmount >= 0
+        && (!('price' in data) || (data.price is number && data.price >= 0))
+        && (!('priceLocked' in data) || data.priceLocked is bool)
+        && isValidFoodItemList(data.foodItems)
+        && data.foodTotalAmount is number && data.foodTotalAmount >= 0
+        && (!('deliveryNote' in data) || isValidOptionalStr(data.deliveryNote, 300))
+        && data.serviceFeeAmount is number && data.serviceFeeAmount >= 0
+        && data.serviceFeePaid is bool
+        && isValidNonEmptyStr(data.paymentMethod, 32)
+        && isValidOptionalStr(data.paymentProofStatus, 64)
+        && isValidNonEmptyStr(data.mencariPesan, 32)
+        && (
+          data.status == 'mencari-driver'
+          || data.status == 'diterima driver'
+          || data.status == 'menunggu'
+          || data.status == 'diproses'
+          || data.status == 'selesai'
+          || data.status == 'dibatalkan'
+        )
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp
+        && (!('acceptedAt' in data) || isValidOptionalStr(data.acceptedAt, 40))
+        && (!('completedAt' in data) || isValidOptionalStr(data.completedAt, 40))
+        && (!('cancelledAt' in data) || isValidOptionalStr(data.cancelledAt, 40))
+        && (!('cancelReason' in data) || isValidOptionalStr(data.cancelReason, 200));
+    }
+
+    function isValidOpenDispatch(data, orderId) {
+      return data.keys().hasAll([
+          'orderId', 'orderCode', 'customerUid', 'driverUid',
+          'serviceType', 'cityName', 'areaSummary',
+          'pickupAddress', 'destinationAddress',
+          'distanceKm', 'fareAmount', 'foodTotalAmount',
+          'serviceFeeAmount', 'paymentMethod', 'status', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'orderId', 'orderCode', 'customerUid', 'customerId', 'driverUid', 'driverId',
+          'serviceType', 'cityName', 'areaSummary',
+          'pickupAddress', 'destinationAddress', 'destAddress',
+          'pickupLat', 'pickupLng', 'destLat', 'destLng',
+          'customerLat', 'customerLng',
+          'distanceKm', 'distanceKM', 'distanceSource', 'mapyangdipakai', 'mapProvider', 'measurementId',
+          'fareAmount', 'price', 'priceLocked', 'foodTotalAmount',
+          'foodItemsSummary', 'deliveryNote',
+          'serviceFeeAmount', 'paymentMethod',
+          'assignedDriverName', 'priorityDriverUid', 'priorityDriverName',
+          'turnStartedAt', 'skippedDriverUids',
+          'status', 'createdAt', 'updatedAt', 'completedAt', 'cancelledAt', 'cancelReason'
+        ])
+        && isValidId(data.orderId)
+        && data.orderId == orderId
+        && isValidNonEmptyStr(data.orderCode, 32)
+        && isValidId(data.customerUid)
+        && (!('customerId' in data) || isValidOptionalStr(data.customerId, 128))
+        && data.driverUid is string && data.driverUid.size() <= 128
+        && (!('driverId' in data) || data.driverId == null || isValidOptionalStr(data.driverId, 128))
+        && (data.serviceType == 'BIKE' || data.serviceType == 'GO FOOD' || data.serviceType == 'DELIVERY')
+        && isValidNonEmptyStr(data.cityName, 100)
+        && isValidNonEmptyStr(data.areaSummary, 160)
+        && isValidNonEmptyStr(data.pickupAddress, 300)
+        && isValidNonEmptyStr(data.destinationAddress, 300)
+        && (!('destAddress' in data) || isValidOptionalStr(data.destAddress, 300))
+        && (!('pickupLat' in data) || isWithinIndonesiaLat(data.pickupLat))
+        && (!('pickupLng' in data) || isWithinIndonesiaLng(data.pickupLng))
+        && (!('destLat' in data) || isWithinIndonesiaLat(data.destLat))
+        && (!('destLng' in data) || isWithinIndonesiaLng(data.destLng))
+        && (!('customerLat' in data) || isWithinIndonesiaLat(data.customerLat))
+        && (!('customerLng' in data) || isWithinIndonesiaLng(data.customerLng))
+        && data.distanceKm is number && data.distanceKm >= 0
+        && (!('distanceKM' in data) || (data.distanceKM is number && data.distanceKM >= 0))
+        && (!('distanceSource' in data) || isValidOptionalStr(data.distanceSource, 64))
+        && (!('mapyangdipakai' in data) || data.mapyangdipakai == 'osm' || data.mapyangdipakai == 'Google')
+        && (!('mapProvider' in data) || data.mapProvider == 'osm' || data.mapProvider == 'Google')
+        && (!('measurementId' in data) || isValidOptionalStr(data.measurementId, 128))
+        && data.fareAmount is number && data.fareAmount >= 0
+        && (!('price' in data) || (data.price is number && data.price >= 0))
+        && (!('priceLocked' in data) || data.priceLocked is bool)
+        && data.foodTotalAmount is number && data.foodTotalAmount >= 0
+        && (!('foodItemsSummary' in data) || isValidOptionalStr(data.foodItemsSummary, 300))
+        && (!('deliveryNote' in data) || isValidOptionalStr(data.deliveryNote, 300))
+        && data.serviceFeeAmount is number && data.serviceFeeAmount >= 0
+        && isValidNonEmptyStr(data.paymentMethod, 32)
+        && (!('assignedDriverName' in data) || isValidOptionalStr(data.assignedDriverName, 100))
+        && (!('priorityDriverUid' in data) || isValidOptionalStr(data.priorityDriverUid, 128))
+        && (!('priorityDriverName' in data) || isValidOptionalStr(data.priorityDriverName, 100))
+        && (!('turnStartedAt' in data) || data.turnStartedAt is timestamp)
+        && (!('skippedDriverUids' in data) || isValidSkippedUidList(data.skippedDriverUids))
+        && (
+          data.status == 'mencari-driver'
+          || data.status == 'diterima driver'
+          || data.status == 'menunggu'
+          || data.status == 'diproses'
+          || data.status == 'selesai'
+          || data.status == 'dibatalkan'
+        )
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp
+        && (!('completedAt' in data) || isValidOptionalStr(data.completedAt, 40))
+        && (!('cancelledAt' in data) || isValidOptionalStr(data.cancelledAt, 40))
+        && (!('cancelReason' in data) || isValidOptionalStr(data.cancelReason, 200));
+    }
+
+    function isValidDistanceMeasurement(data, measurementId) {
+      return data.keys().hasAll([
+          'id', 'orderId', 'userId',
+          'pickupLat', 'pickupLng', 'destLat', 'destLng',
+          'distanceKm', 'distanceLocked', 'measurementSource',
+          'fareAmount', 'serviceFeeAmount', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'orderId', 'userId',
+          'pickupLat', 'pickupLng', 'destLat', 'destLng',
+          'distanceKm', 'distanceLocked', 'measurementSource',
+          'fareAmount', 'serviceFeeAmount', 'distanceProof', 'createdAt'
+        ])
+        && isValidId(data.id)
+        && data.id == measurementId
+        && isValidId(data.orderId)
+        && isValidId(data.userId)
+        && isWithinIndonesiaLat(data.pickupLat)
+        && isWithinIndonesiaLng(data.pickupLng)
+        && isWithinIndonesiaLat(data.destLat)
+        && isWithinIndonesiaLng(data.destLng)
+        && data.distanceKm is number && data.distanceKm >= 0.1 && data.distanceKm <= 100
+        && data.distanceLocked is bool
+        && isValidNonEmptyStr(data.measurementSource, 64)
+        && data.fareAmount is number && data.fareAmount >= 5000 && data.fareAmount <= 204000
+        && isValidNationalRouteAndFare(data)
+        && data.serviceFeeAmount is number && data.serviceFeeAmount >= 0
+        && (!('distanceProof' in data) || isValidOptionalStr(data.distanceProof, 128))
+        && data.createdAt is timestamp;
+    }
+
+    function isValidDriverStatus(data, driverId) {
+      return data.keys().hasAll(['uid', 'displayName', 'isOnline', 'updatedAt'])
+        && data.keys().hasOnly([
+          'uid', 'displayName', 'phone', 'isOnline',
+          'accountStatus', 'isBlocked', 'blockedAt', 'blockedReason',
+          'driverLat', 'driverLng', 'gpsUpdatedAt', 'updatedAt',
+          'systemButtonUnlocked', 'mitraPackageType', 'mitraPackageStatus',
+          'mitraPackagePurchasedAt', 'mitraPackageExpiresAt', 'mitraPackageExpiresAtMs',
+          'mitraPaymentId', 'bukti_pembayaran', 'selfiePhotoUrl', 'vehiclePhotoUrl',
+          'goOrderProofSig', 'mitraVerificationMessage'
+        ])
+        && isValidId(data.uid)
+        && data.uid == driverId
+        && isValidNonEmptyStr(data.displayName, 100)
+        && (!('phone' in data) || isValidOptionalStr(data.phone, 32))
+        && data.isOnline is bool
+        && (!('accountStatus' in data) || (data.accountStatus == 'active' || data.accountStatus == 'blocked_permanent'))
+        && (!('isBlocked' in data) || data.isBlocked is bool)
+        && (!('blockedAt' in data) || isValidOptionalStr(data.blockedAt, 40))
+        && (!('blockedReason' in data) || isValidOptionalStr(data.blockedReason, 400))
+        && (!('driverLat' in data) || isWithinIndonesiaLat(data.driverLat))
+        && (!('driverLng' in data) || isWithinIndonesiaLng(data.driverLng))
+        && (!('gpsUpdatedAt' in data) || data.gpsUpdatedAt is timestamp)
+        && (!('systemButtonUnlocked' in data) || data.systemButtonUnlocked is bool)
+        && (!('mitraPackageType' in data) || (
+          data.mitraPackageType == 'none'
+          || data.mitraPackageType == 'paket_mini'
+          || data.mitraPackageType == 'paket_hemat'
+          || data.mitraPackageType == 'paket_juara'
+          || data.mitraPackageType == 'go_order_admin'
+        ))
+        && (!('mitraPackageStatus' in data) || (
+          data.mitraPackageStatus == 'locked'
+          || data.mitraPackageStatus == 'active'
+          || data.mitraPackageStatus == 'expired'
+        ))
+        && (!('mitraPackagePurchasedAt' in data) || isValidOptionalStr(data.mitraPackagePurchasedAt, 40))
+        && (!('mitraPackageExpiresAt' in data) || isValidOptionalStr(data.mitraPackageExpiresAt, 40))
+        && (!('mitraPackageExpiresAtMs' in data) || (data.mitraPackageExpiresAtMs is number && data.mitraPackageExpiresAtMs >= 0))
+        && (!('mitraPaymentId' in data) || isValidOptionalStr(data.mitraPaymentId, 128))
+        && (!('bukti_pembayaran' in data) || isValidOptionalStr(data.bukti_pembayaran, 1000))
+        && (!('selfiePhotoUrl' in data) || isValidOptionalStr(data.selfiePhotoUrl, 1000))
+        && (!('vehiclePhotoUrl' in data) || isValidOptionalStr(data.vehiclePhotoUrl, 1000))
+        && (!('goOrderProofSig' in data) || isValidOptionalStr(data.goOrderProofSig, 128))
+        && (!('mitraVerificationMessage' in data) || isValidOptionalStr(data.mitraVerificationMessage, 200))
+        && data.updatedAt is timestamp;
+    }
+
+    function isDriverProfileOnlyUpdate(incomingData, existingData) {
+      return incomingData.diff(existingData).affectedKeys().hasOnly([
+          'uid', 'displayName', 'phone', 'selfiePhotoUrl', 'vehiclePhotoUrl',
+          'driverLat', 'driverLng', 'gpsUpdatedAt', 'updatedAt'
+        ])
+        && (!('isOnline' in existingData) || incomingData.isOnline == existingData.isOnline)
+        && (!('systemButtonUnlocked' in existingData) || incomingData.systemButtonUnlocked == existingData.systemButtonUnlocked)
+        && (!('isBlocked' in existingData) || incomingData.isBlocked == existingData.isBlocked)
+        && (!('accountStatus' in existingData) || incomingData.accountStatus == existingData.accountStatus)
+        && (!('mitraPackageType' in existingData) || incomingData.mitraPackageType == existingData.mitraPackageType)
+        && (!('mitraPackageStatus' in existingData) || incomingData.mitraPackageStatus == existingData.mitraPackageStatus);
+    }
+
+    function isDriverMitraPayloadValid(data, driverId) {
+      return (!(data.isOnline == true || (('systemButtonUnlocked' in data) && data.systemButtonUnlocked == true)))
+        || (
+          'mitraPackageType' in data
+          && 'mitraPackageStatus' in data
+          && data.mitraPackageStatus == 'active'
+          && (
+            (
+              data.mitraPackageType == 'go_order_admin'
+              && 'goOrderProofSig' in data
+              && isValidNonEmptyStr(data.goOrderProofSig, 128)
+              && data.goOrderProofSig.size() == 64
+            )
+            || (
+              (
+                data.mitraPackageType == 'paket_mini'
+                || data.mitraPackageType == 'paket_hemat'
+                || data.mitraPackageType == 'paket_juara'
+              )
+              && 'mitraPaymentId' in data
+              && isValidId(data.mitraPaymentId)
+              && exists(/databases/$(database)/documents/payments/$(data.mitraPaymentId))
+              && get(/databases/$(database)/documents/payments/$(data.mitraPaymentId)).data.userId == driverId
+              && get(/databases/$(database)/documents/payments/$(data.mitraPaymentId)).data.paymentStatus == 'verified'
+              && 'mitraPackageExpiresAtMs' in data
+              && data.mitraPackageExpiresAtMs is number
+              && data.mitraPackageExpiresAtMs > request.time.toMillis()
+              && (
+                (data.mitraPackageType == 'paket_mini' && data.mitraPackageExpiresAtMs <= request.time.toMillis() + 87000000)
+                || (data.mitraPackageType == 'paket_hemat' && data.mitraPackageExpiresAtMs <= request.time.toMillis() + 605400000)
+                || (data.mitraPackageType == 'paket_juara' && data.mitraPackageExpiresAtMs <= request.time.toMillis() + 2592600000)
+              )
+            )
+          )
+        );
+    }
+
+    function isDriverMitraActive(driverUid) {
+      return exists(/databases/$(database)/documents/drivers/$(driverUid))
+        && get(/databases/$(database)/documents/drivers/$(driverUid)).data.systemButtonUnlocked == true
+        && get(/databases/$(database)/documents/drivers/$(driverUid)).data.mitraPackageStatus == 'active'
+        && (
+          (
+            get(/databases/$(database)/documents/drivers/$(driverUid)).data.mitraPackageType == 'go_order_admin'
+            && get(/databases/$(database)/documents/drivers/$(driverUid)).data.isOnline == true
+          )
+          || (
+            (
+              get(/databases/$(database)/documents/drivers/$(driverUid)).data.mitraPackageType == 'paket_mini'
+              || get(/databases/$(database)/documents/drivers/$(driverUid)).data.mitraPackageType == 'paket_hemat'
+              || get(/databases/$(database)/documents/drivers/$(driverUid)).data.mitraPackageType == 'paket_juara'
+            )
+            && (
+              !('mitraPackageExpiresAtMs' in get(/databases/$(database)/documents/drivers/$(driverUid)).data)
+              || !(get(/databases/$(database)/documents/drivers/$(driverUid)).data.mitraPackageExpiresAtMs is number)
+              || get(/databases/$(database)/documents/drivers/$(driverUid)).data.mitraPackageExpiresAtMs > request.time.toMillis()
+            )
+          )
+        );
+    }
+
+    function isDriverMitraActiveAfter(driverId) {
+      return existsAfter(/databases/$(database)/documents/drivers/$(driverId))
+        && getAfter(/databases/$(database)/documents/drivers/$(driverId)).data.systemButtonUnlocked == true
+        && getAfter(/databases/$(database)/documents/drivers/$(driverId)).data.mitraPackageStatus == 'active'
+        && (
+          (
+            getAfter(/databases/$(database)/documents/drivers/$(driverId)).data.mitraPackageType == 'go_order_admin'
+            && getAfter(/databases/$(database)/documents/drivers/$(driverId)).data.isOnline == true
+          )
+          || (
+            (
+              getAfter(/databases/$(database)/documents/drivers/$(driverId)).data.mitraPackageType == 'paket_mini'
+              || getAfter(/databases/$(database)/documents/drivers/$(driverId)).data.mitraPackageType == 'paket_hemat'
+              || getAfter(/databases/$(database)/documents/drivers/$(driverId)).data.mitraPackageType == 'paket_juara'
+            )
+            && getAfter(/databases/$(database)/documents/drivers/$(driverId)).data.mitraPackageExpiresAtMs is number
+            && getAfter(/databases/$(database)/documents/drivers/$(driverId)).data.mitraPackageExpiresAtMs > request.time.toMillis()
+          )
+        );
+    }
+
+    function isDriverNotBlocked(driverUid) {
+      return !exists(/databases/$(database)/documents/drivers/$(driverUid))
+        || (
+          (!('isBlocked' in get(/databases/$(database)/documents/drivers/$(driverUid)).data)
+            || get(/databases/$(database)/documents/drivers/$(driverUid)).data.isBlocked != true)
+          && (!('accountStatus' in get(/databases/$(database)/documents/drivers/$(driverUid)).data)
+            || get(/databases/$(database)/documents/drivers/$(driverUid)).data.accountStatus != 'blocked_permanent')
+        );
+    }
+
+    function isValidDriverPresence(data, driverId) {
+      return data.keys().hasAll(['uid', 'displayName', 'isOnline', 'lat', 'lng', 'gpsUpdatedAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'displayName', 'isOnline', 'lat', 'lng', 'gpsUpdatedAt', 'updatedAt'])
+        && isValidId(data.uid)
+        && data.uid == driverId
+        && isValidNonEmptyStr(data.displayName, 100)
+        && data.isOnline is bool
+        && isValidLat(data.lat)
+        && isValidLng(data.lng)
+        && (
+          (!data.isOnline && data.lat == 0 && data.lng == 0)
+          || (isWithinIndonesiaLat(data.lat) && isWithinIndonesiaLng(data.lng))
+        )
+        && data.gpsUpdatedAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidDeclinedOrder(data, driverId, orderId) {
+      return data.keys().hasAll(['driverUid', 'orderId', 'declinedAt'])
+        && data.keys().hasOnly(['driverUid', 'orderId', 'declinedAt'])
+        && isValidId(data.driverUid)
+        && data.driverUid == driverId
+        && isValidId(data.orderId)
+        && data.orderId == orderId
+        && data.declinedAt is timestamp;
+    }
+
+    function isValidPaymentVerification(data, attemptId) {
+      return data.keys().hasAll([
+          'id', 'uid', 'paymentMethod', 'expectedAmount', 'status', 'reason', 'proofHash', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'uid', 'paymentMethod', 'expectedAmount', 'status', 'reason', 'proofHash', 'rejectionCode', 'receiptTimestampText', 'bukti_pembayaran', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.id)
+        && data.id == attemptId
+        && isValidId(data.uid)
+        && isValidNonEmptyStr(data.paymentMethod, 32)
+        && data.expectedAmount is number && data.expectedAmount >= 0
+        && (data.status == 'pending' || data.status == 'approved' || data.status == 'verified' || data.status == 'rejected')
+        && isValidOptionalStr(data.reason, 400)
+        && isValidOptionalStr(data.proofHash, 128)
+        && (!('rejectionCode' in data) || isValidOptionalStr(data.rejectionCode, 64))
+        && (!('receiptTimestampText' in data) || isValidOptionalStr(data.receiptTimestampText, 64))
+        && (!('bukti_pembayaran' in data) || isValidOptionalStr(data.bukti_pembayaran, 1000))
+        && data.createdAt is timestamp
+        && (!('updatedAt' in data) || data.updatedAt is timestamp);
+    }
+
+    function isValidPaymentVerificationAdminUpdate(data) {
+      return data.status is string
+        && data.status.size() <= 32
+        && (data.status == 'pending' || data.status == 'approved' || data.status == 'verified' || data.status == 'rejected')
+        && (!('reason' in data) || isValidOptionalStr(data.reason, 400))
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidPaymentRecord(data, paymentId) {
+      return data.keys().hasAll([
+          'id', 'userId', 'expectedAmount', 'paymentStatus', 'used',
+          'transactionId', 'proofHash', 'paymentMethod',
+          'createdAt', 'updatedAt', 'verifiedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'userId', 'expectedAmount', 'paymentStatus', 'used',
+          'transactionId', 'proofHash', 'proofFileName', 'paymentMethod',
+          'bukti_pembayaran', 'receiptTimestampText', 'verifiedServerAt',
+          'createdAt', 'updatedAt', 'verifiedAt'
+        ])
+        && isValidId(data.id)
+        && data.id == paymentId
+        && isValidId(data.userId)
+        && data.expectedAmount is number && data.expectedAmount >= 0
+        && (data.paymentStatus == 'pending' || data.paymentStatus == 'verified' || data.paymentStatus == 'rejected')
+        && data.used == true
+        && isValidNonEmptyStr(data.transactionId, 128)
+        && isValidNonEmptyStr(data.proofHash, 128)
+        && (!('proofFileName' in data) || isValidOptionalStr(data.proofFileName, 200))
+        && (!('bukti_pembayaran' in data) || isValidOptionalStr(data.bukti_pembayaran, 1000))
+        && (!('receiptTimestampText' in data) || isValidOptionalStr(data.receiptTimestampText, 64))
+        && (!('verifiedServerAt' in data) || isValidOptionalStr(data.verifiedServerAt, 40))
+        && isValidNonEmptyStr(data.paymentMethod, 32)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp
+        && data.verifiedAt is timestamp;
+    }
+
+    function isValidPaymentStatusUpdate(data) {
+      return data.paymentStatus is string
+        && data.paymentStatus.size() <= 32
+        && (data.paymentStatus == 'pending' || data.paymentStatus == 'verified' || data.paymentStatus == 'rejected')
+        && data.updatedAt is timestamp
+        && data.verifiedAt is timestamp;
+    }
+
+    function isValidUsedTransaction(data, txKey) {
+      return data.keys().hasAll(['txKey', 'transactionId', 'userId', 'paymentId', 'expectedAmount', 'verifiedAt'])
+        && data.keys().hasOnly(['txKey', 'transactionId', 'userId', 'paymentId', 'expectedAmount', 'verifiedAt'])
+        && isValidId(data.txKey)
+        && data.txKey == txKey
+        && isValidNonEmptyStr(data.transactionId, 128)
+        && isValidId(data.userId)
+        && isValidId(data.paymentId)
+        && data.expectedAmount is number && data.expectedAmount >= 0
+        && data.verifiedAt is timestamp;
+    }
+
+    function isValidUsedProofImage(data, proofHash) {
+      return data.keys().hasAll(['proofHash', 'proofFileName', 'userId', 'paymentId', 'txKey', 'verifiedAt'])
+        && data.keys().hasOnly(['proofHash', 'proofFileName', 'userId', 'paymentId', 'txKey', 'verifiedAt'])
+        && isValidId(data.proofHash)
+        && data.proofHash == proofHash
+        && isValidOptionalStr(data.proofFileName, 200)
+        && isValidId(data.userId)
+        && isValidId(data.paymentId)
+        && isValidId(data.txKey)
+        && data.verifiedAt is timestamp;
+    }
+
+    function isValidCustomerReport(data, reportId) {
+      return data.keys().hasAll([
+          'id', 'customerUid', 'customerName', 'driverUid', 'driverName',
+          'orderCode', 'reportContent', 'status', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'customerUid', 'customerName', 'customerEmail',
+          'driverUid', 'driverName', 'driverPhone',
+          'orderId', 'orderCode', 'reportContent', 'status',
+          'actionByUid', 'actionAt', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.id)
+        && data.id == reportId
+        && isValidId(data.customerUid)
+        && isValidNonEmptyStr(data.customerName, 100)
+        && (!('customerEmail' in data) || isValidOptionalStr(data.customerEmail, 200))
+        && data.driverUid is string && data.driverUid.size() <= 128
+        && (data.driverUid == '' || isValidId(data.driverUid))
+        && isValidNonEmptyStr(data.driverName, 100)
+        && (!('driverPhone' in data) || isValidOptionalStr(data.driverPhone, 32))
+        && (!('orderId' in data) || isValidOptionalStr(data.orderId, 128))
+        && isValidNonEmptyStr(data.orderCode, 32)
+        && isValidNonEmptyStr(data.reportContent, 1000)
+        && (data.status == 'belum di tindak' || data.status == 'sudah di BLOKIR')
+        && (!('actionByUid' in data) || isValidId(data.actionByUid))
+        && (!('actionAt' in data) || isValidOptionalStr(data.actionAt, 40))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidShareLink(data, linkId) {
+      return data.keys().hasAll([
+          'id', 'linkType', 'title', 'url', 'createdByUid', 'active', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'linkType', 'title', 'url', 'createdByUid', 'active', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.id)
+        && data.id == linkId
+        && (data.linkType == 'public' || data.linkType == 'customer' || data.linkType == 'driver')
+        && isValidNonEmptyStr(data.title, 120)
+        && isValidNonEmptyStr(data.url, 500)
+        && isValidId(data.createdByUid)
+        && data.active is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidDriverPackage(data, packageId) {
+      return data.keys().hasAll([
+          'id', 'title', 'price', 'priceLabel', 'durationLabel',
+          'durationMs', 'description', 'active', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'title', 'price', 'priceLabel', 'durationLabel',
+          'durationMs', 'description', 'active', 'updatedByUid', 'updatedAt'
+        ])
+        && isValidId(data.id)
+        && data.id == packageId
+        && (data.id == 'paket_mini' || data.id == 'paket_hemat' || data.id == 'paket_juara')
+        && isValidNonEmptyStr(data.title, 80)
+        && data.price is number && data.price >= 0
+        && isValidNonEmptyStr(data.priceLabel, 80)
+        && isValidNonEmptyStr(data.durationLabel, 80)
+        && data.durationMs is number && data.durationMs >= 60000
+        && isValidNonEmptyStr(data.description, 400)
+        && data.active is bool
+        && (!('updatedByUid' in data) || isValidId(data.updatedByUid))
+        && data.updatedAt == request.time;
+    }
+
+    function isValidDriverPackageOrder(data, recordId) {
+      return data.keys().hasAll([
+          'id', 'driverUid', 'driverName', 'packageId', 'packageTitle',
+          'price', 'durationLabel', 'paymentMethod', 'status',
+          'purchasedAt', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'driverUid', 'driverName', 'driverPhone',
+          'packageId', 'packageTitle', 'price', 'durationLabel',
+          'paymentMethod', 'paymentId', 'bukti_pembayaran', 'goOrderProofSig',
+          'status', 'purchasedAt', 'expiresAt', 'expiresAtMs',
+          'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.id)
+        && data.id == recordId
+        && isValidId(data.driverUid)
+        && isValidNonEmptyStr(data.driverName, 100)
+        && (!('driverPhone' in data) || isValidOptionalStr(data.driverPhone, 32))
+        && (
+          data.packageId == 'paket_mini'
+          || data.packageId == 'paket_hemat'
+          || data.packageId == 'paket_juara'
+          || data.packageId == 'go_order_admin'
+        )
+        && isValidNonEmptyStr(data.packageTitle, 100)
+        && data.price is number && data.price >= 0
+        && isValidNonEmptyStr(data.durationLabel, 80)
+        && (
+          data.paymentMethod == 'NO. DANA'
+          || data.paymentMethod == 'REK. BRI'
+          || data.paymentMethod == 'QRIS DANA'
+          || data.paymentMethod == 'GO ORDER ADMIN'
+        )
+        && (!('paymentId' in data) || isValidOptionalStr(data.paymentId, 128))
+        && (!('bukti_pembayaran' in data) || isValidOptionalStr(data.bukti_pembayaran, 1000))
+        && (!('goOrderProofSig' in data) || isValidOptionalStr(data.goOrderProofSig, 128))
+        && (data.status == 'active' || data.status == 'expired')
+        && isValidNonEmptyStr(data.purchasedAt, 40)
+        && (!('expiresAt' in data) || isValidOptionalStr(data.expiresAt, 40))
+        && (!('expiresAtMs' in data) || (data.expiresAtMs is number && data.expiresAtMs >= 0))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // -------------------------------------------------------------------------
+    // Collection Rules
+    // -------------------------------------------------------------------------
+
+    // Admins Registry
+    match /admins/{adminUid} {
+      allow get: if isValidId(adminUid) && (isOwner(adminUid) || isAdmin());
+      allow list: if isSuperAdmin();
+      allow create: if isSuperAdmin()
+        && isValidId(adminUid)
+        && isValidAdminUser(incoming(), adminUid);
+      allow update: if isSuperAdmin()
+        && isValidId(adminUid)
+        && isValidAdminUser(incoming(), adminUid)
+        && incoming().createdAt == existing().createdAt;
+      allow delete: if isSuperAdmin() && isValidId(adminUid);
+    }
+
+    // App Settings
+    match /appSettings/{settingId} {
+      allow get: if isValidId(settingId) && settingId == 'public' && isSignedIn();
+      allow list: if isSignedIn();
+      allow create, update: if isSignedIn()
+        && isValidId(settingId)
+        && settingId == 'public'
+        && isValidAppSetting(incoming());
+      allow delete: if false;
+    }
+
+    // Users Non-PII Profile
+    match /users/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isSuperAdmin();
+      allow create: if isSignedIn()
+        && isValidId(userId)
+        && isOwner(userId)
+        && isValidUserProfile(incoming(), userId)
+        && (!('isBlocked' in incoming()) || incoming().isBlocked == false)
+        && (!('accountStatus' in incoming()) || incoming().accountStatus == 'active');
+      allow update: if isSignedIn()
+        && isValidId(userId)
+        && isValidUserProfile(incoming(), userId)
+        && (!('uid' in existing()) || incoming().uid == existing().uid)
+        && (!('createdAt' in existing()) || incoming().createdAt == existing().createdAt)
+        && (
+          isAdmin()
+          || (
+            isOwner(userId)
+            && (!('isBlocked' in existing()) || existing().isBlocked != true)
+            && (!('accountStatus' in existing()) || existing().accountStatus != 'blocked_permanent')
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'uid', 'displayName', 'fullName', 'birthPlaceDate', 'phone', 'email',
+              'plateNumber', 'motorName', 'motorColor', 'selfiePhotoUrl',
+              'photoUrl', 'vehiclePhotoUrl', 'address', 'registeredAt',
+              'role', 'statusUser', 'createdAt', 'updatedAt'
+            ])
+          )
+        );
+      allow delete: if isSuperAdmin() && isValidId(userId);
+
+      // Isolated Private PII Subcollection
+      match /private/{docId} {
+        allow get: if isValidId(userId) && isValidId(docId) && (isOwner(userId) || isAdmin());
+        allow list: if isSuperAdmin();
+        allow create: if isSignedIn()
+          && isValidId(userId)
+          && isValidId(docId)
+          && docId == 'info'
+          && isOwner(userId)
+          && isValidUserPrivateInfo(incoming(), userId);
+        allow update: if isSignedIn()
+          && isValidId(userId)
+          && isValidId(docId)
+          && docId == 'info'
+          && isValidUserPrivateInfo(incoming(), userId)
+          && (
+            isAdmin()
+            || (
+              isOwner(userId)
+              && (!('uid' in existing()) || incoming().uid == existing().uid)
+              && incoming().diff(existing()).affectedKeys().hasOnly(['uid', 'email', 'phone', 'savedAddress', 'updatedAt'])
+            )
+          );
+        allow delete: if isSuperAdmin() && isValidId(userId) && isValidId(docId);
+      }
+
+      // Customer Saved Pickup & Destination Locations
+      match /savedLocations/{locationId} {
+        allow get: if isValidId(userId) && isValidId(locationId) && (isOwner(userId) || isAdmin());
+        allow list: if isValidId(userId) && (isOwner(userId) || isAdmin());
+        allow create: if isSignedIn()
+          && isValidId(userId)
+          && isValidId(locationId)
+          && isOwner(userId)
+          && isValidSavedLocation(incoming(), userId, locationId);
+        allow update: if isSignedIn()
+          && isValidId(userId)
+          && isValidId(locationId)
+          && isOwner(userId)
+          && isValidSavedLocation(incoming(), userId, locationId)
+          && incoming().id == existing().id
+          && incoming().uid == existing().uid
+          && incoming().createdAt == existing().createdAt;
+        allow delete: if isValidId(userId) && isValidId(locationId) && (isOwner(userId) || isAdmin());
+      }
+    }
+
+    // Orders Collection (Signed-in Customer & Driver Create, Read, Status Update)
+    match /orders/{orderId} {
+      allow get, list: if request.auth != null;
+      allow create: if request.auth != null;
+      allow update: if request.auth != null;
+      allow delete: if request.auth != null && isSuperAdmin();
+    }
+
+    // Open Dispatch Board (Signed-in Customer & Driver Create, Read, Status Update)
+    match /openDispatch/{orderId} {
+      allow get, list: if request.auth != null;
+      allow create: if request.auth != null;
+      allow update: if request.auth != null;
+      allow delete: if request.auth != null && isSuperAdmin();
+    }
+
+    // Route Distance Measurements (Atomic batch companion for order creation)
+    match /distanceMeasurements/{measurementId} {
+      allow get, list: if request.auth != null;
+      allow create: if request.auth != null;
+      allow update: if false;
+      allow delete: if request.auth != null && isSuperAdmin();
+    }
+
+    // Driver Status & Profile
+    match /drivers/{driverId} {
+      allow get: if isValidId(driverId) && (isOwner(driverId) || isAdmin());
+      allow list: if isSuperAdmin();
+      allow create: if isSignedIn()
+        && isValidId(driverId)
+        && isValidDriverStatus(incoming(), driverId)
+        && (
+          isAdmin()
+          || (
+            isOwner(driverId)
+            && isDriverMitraPayloadValid(incoming(), driverId)
+            && (!('isBlocked' in incoming()) || incoming().isBlocked == false)
+            && (!('accountStatus' in incoming()) || incoming().accountStatus == 'active')
+          )
+        );
+      allow update: if isSignedIn()
+        && isValidId(driverId)
+        && isValidDriverStatus(incoming(), driverId)
+        && (
+          isAdmin()
+          || (
+            isOwner(driverId)
+            && (!('isBlocked' in existing()) || existing().isBlocked != true)
+            && (!('accountStatus' in existing()) || existing().accountStatus != 'blocked_permanent')
+            && (!('uid' in existing()) || incoming().uid == existing().uid)
+            && (
+              isDriverProfileOnlyUpdate(incoming(), existing())
+              || (
+                isDriverMitraPayloadValid(incoming(), driverId)
+                && incoming().diff(existing()).affectedKeys().hasOnly([
+                  'uid', 'displayName', 'phone', 'isOnline',
+                  'driverLat', 'driverLng', 'gpsUpdatedAt', 'updatedAt',
+                  'systemButtonUnlocked', 'mitraPackageType', 'mitraPackageStatus',
+                  'mitraPackagePurchasedAt', 'mitraPackageExpiresAt', 'mitraPackageExpiresAtMs',
+                  'mitraPaymentId', 'bukti_pembayaran', 'selfiePhotoUrl', 'vehiclePhotoUrl',
+                  'goOrderProofSig', 'mitraVerificationMessage'
+                ])
+              )
+            )
+          )
+        );
+      allow delete: if isSuperAdmin() && isValidId(driverId);
+
+      match /declinedOrders/{orderId} {
+        allow get: if isValidId(driverId) && isValidId(orderId) && (isOwner(driverId) || isAdmin());
+        allow list: if isValidId(driverId) && (isOwner(driverId) || isAdmin());
+        allow create: if isSignedIn()
+          && isValidId(driverId)
+          && isValidId(orderId)
+          && isOwner(driverId)
+          && isValidDeclinedOrder(incoming(), driverId, orderId);
+        allow update: if false;
+        allow delete: if isValidId(driverId) && isValidId(orderId) && (isOwner(driverId) || isAdmin());
+      }
+    }
+
+    // Live GPS Presence for Online Drivers
+    match /driverPresence/{driverId} {
+      allow get: if isSignedIn()
+        && isValidId(driverId)
+        && (isOwner(driverId) || isAdmin() || existing().isOnline == true);
+      allow list: if isSignedIn() && resource.data.isOnline == true;
+      allow create: if isSignedIn()
+        && isValidId(driverId)
+        && isValidDriverPresence(incoming(), driverId)
+        && (
+          isAdmin()
+          || (
+            isOwner(driverId)
+            && isDriverNotBlocked(driverId)
+            && (!incoming().isOnline || isDriverMitraActiveAfter(driverId))
+          )
+        );
+      allow update: if isSignedIn()
+        && isValidId(driverId)
+        && isValidDriverPresence(incoming(), driverId)
+        && (
+          isAdmin()
+          || (
+            isOwner(driverId)
+            && isDriverNotBlocked(driverId)
+            && (!incoming().isOnline || isDriverMitraActiveAfter(driverId))
+            && (!('uid' in existing()) || incoming().uid == existing().uid)
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'uid', 'displayName', 'isOnline', 'lat', 'lng', 'gpsUpdatedAt', 'updatedAt'
+            ])
+          )
+        );
+      allow delete: if isSuperAdmin() && isValidId(driverId);
+    }
+
+    // Payment Verification Audit Trail
+    match /paymentVerifications/{attemptId} {
+      allow get: if isSignedIn()
+        && isValidId(attemptId)
+        && (existing().uid == request.auth.uid || isAdmin());
+      allow list: if isSignedIn()
+        && (resource.data.uid == request.auth.uid || isSuperAdmin());
+      allow create: if isSignedIn()
+        && isValidId(attemptId)
+        && isValidPaymentVerification(incoming(), attemptId)
+        && incoming().uid == request.auth.uid
+        && (incoming().status == 'pending' || incoming().status == 'verified' || incoming().status == 'rejected');
+      allow update: if isSignedIn()
+        && isValidId(attemptId)
+        && isValidPaymentVerificationAdminUpdate(incoming())
+        && (isAdmin() || isSuperAdmin())
+        && (!('id' in existing()) || incoming().id == existing().id)
+        && (!('uid' in existing()) || incoming().uid == existing().uid)
+        && (!('createdAt' in existing()) || incoming().createdAt == existing().createdAt)
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'status', 'reason', 'updatedAt'
+        ]);
+      allow delete: if isSuperAdmin() && isValidId(attemptId);
+    }
+
+    // Payment Records
+    match /payments/{paymentId} {
+      allow get: if isSignedIn()
+        && isValidId(paymentId)
+        && (existing().userId == request.auth.uid || isAdmin());
+      allow list: if isSignedIn()
+        && (resource.data.userId == request.auth.uid || isSuperAdmin());
+      allow create: if isSignedIn()
+        && isValidId(paymentId)
+        && isValidPaymentRecord(incoming(), paymentId)
+        && incoming().userId == request.auth.uid
+        && (incoming().paymentStatus == 'pending' || incoming().paymentStatus == 'verified');
+      allow update: if isSignedIn()
+        && isValidId(paymentId)
+        && isValidPaymentStatusUpdate(incoming())
+        && (isAdmin() || isSuperAdmin())
+        && (!('id' in existing()) || incoming().id == existing().id)
+        && (!('userId' in existing()) || incoming().userId == existing().userId)
+        && (!('createdAt' in existing()) || incoming().createdAt == existing().createdAt)
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'paymentStatus', 'verifiedAt', 'updatedAt'
+        ]);
+      allow delete: if isSuperAdmin() && isValidId(paymentId);
+    }
+
+    // Used Transaction ID Lock
+    match /usedTransactions/{txKey} {
+      allow get: if isSignedIn() && isValidId(txKey);
+      allow list: if isSuperAdmin();
+      allow create: if isSignedIn()
+        && isValidId(txKey)
+        && isValidUsedTransaction(incoming(), txKey)
+        && incoming().userId == request.auth.uid;
+      allow update: if false;
+      allow delete: if isSuperAdmin() && isValidId(txKey);
+    }
+
+    // Used Proof Image Hash Lock
+    match /usedProofImages/{proofHash} {
+      allow get: if isSignedIn() && isValidId(proofHash);
+      allow list: if isSuperAdmin();
+      allow create: if isSignedIn()
+        && isValidId(proofHash)
+        && isValidUsedProofImage(incoming(), proofHash)
+        && incoming().userId == request.auth.uid;
+      allow update: if false;
+      allow delete: if isSuperAdmin() && isValidId(proofHash);
+    }
+
+    // Customer Safety & Driver Misconduct Reports
+    match /customerReports/{reportId} {
+      allow get: if isSignedIn()
+        && isValidId(reportId)
+        && (existing().customerUid == request.auth.uid || isAdmin());
+      allow list: if isSignedIn()
+        && (resource.data.customerUid == request.auth.uid || isSuperAdmin());
+      allow create: if isSignedIn()
+        && isValidId(reportId)
+        && isValidCustomerReport(incoming(), reportId)
+        && incoming().customerUid == request.auth.uid
+        && incoming().status == 'belum di tindak';
+      allow update: if isAdmin()
+        && isValidId(reportId)
+        && isValidCustomerReport(incoming(), reportId)
+        && incoming().id == existing().id
+        && incoming().customerUid == existing().customerUid
+        && incoming().customerName == existing().customerName
+        && incoming().driverUid == existing().driverUid
+        && incoming().driverName == existing().driverName
+        && incoming().orderCode == existing().orderCode
+        && incoming().reportContent == existing().reportContent
+        && incoming().createdAt == existing().createdAt
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'status', 'actionByUid', 'actionAt', 'updatedAt'
+        ]);
+      allow delete: if isSuperAdmin() && isValidId(reportId);
+    }
+
+    // Admin Share Links (Public, Dedicated Customer, Dedicated Driver)
+    match /shareLinks/{linkId} {
+      allow get: if isValidId(linkId) && isSignedIn();
+      allow list: if isSuperAdmin();
+      allow create: if isAdmin()
+        && isValidId(linkId)
+        && isValidShareLink(incoming(), linkId)
+        && incoming().createdByUid == request.auth.uid;
+      allow update: if isAdmin()
+        && isValidId(linkId)
+        && isValidShareLink(incoming(), linkId)
+        && incoming().id == existing().id
+        && incoming().createdByUid == existing().createdByUid
+        && incoming().createdAt == existing().createdAt;
+      allow delete: if isSuperAdmin() && isValidId(linkId);
+    }
+
+    // Driver Mitra Packages Catalog (Paket MINI, Paket HEMAT, Paket JUARA)
+    match /driverPackages/{packageId} {
+      allow get, list: if isSignedIn();
+      allow create: if isSignedIn()
+        && isValidId(packageId)
+        && isValidDriverPackage(incoming(), packageId)
+        && isAdmin();
+      allow update: if isSignedIn()
+        && isValidId(packageId)
+        && isValidDriverPackage(incoming(), packageId)
+        && isAdmin();
+      allow delete: if isSuperAdmin() && isValidId(packageId);
+    }
+
+    // Driver Mitra Package Purchases & GO ORDER Admin Activations
+    match /driverPackageOrders/{recordId} {
+      allow get: if isSignedIn()
+        && isValidId(recordId)
+        && (existing().driverUid == request.auth.uid || isAdmin());
+      allow list: if isSignedIn()
+        && (resource.data.driverUid == request.auth.uid || isSuperAdmin());
+      allow create: if isSignedIn()
+        && isValidId(recordId)
+        && isValidDriverPackageOrder(incoming(), recordId)
+        && incoming().driverUid == request.auth.uid
+        && incoming().status == 'active'
+        && (
+          (
+            incoming().packageId == 'go_order_admin'
+            && 'goOrderProofSig' in incoming()
+            && incoming().goOrderProofSig.size() == 64
+          )
+          || (
+            (
+              incoming().packageId == 'paket_mini'
+              || incoming().packageId == 'paket_hemat'
+              || incoming().packageId == 'paket_juara'
+            )
+            && 'paymentId' in incoming()
+            && isValidId(incoming().paymentId)
+            && exists(/databases/$(database)/documents/payments/$(incoming().paymentId))
+            && get(/databases/$(database)/documents/payments/$(incoming().paymentId)).data.userId == request.auth.uid
+            && get(/databases/$(database)/documents/payments/$(incoming().paymentId)).data.paymentStatus == 'verified'
+          )
+        );
+      allow update: if isSignedIn()
+        && isValidId(recordId)
+        && isValidDriverPackageOrder(incoming(), recordId)
+        && incoming().id == existing().id
+        && incoming().driverUid == existing().driverUid
+        && incoming().createdAt == existing().createdAt
+        && (
+          isAdmin()
+          || (
+            existing().driverUid == request.auth.uid
+            && incoming().status == 'expired'
+            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
+          )
+        );
+      allow delete: if isSuperAdmin() && isValidId(recordId);
+    }
+  }
+}

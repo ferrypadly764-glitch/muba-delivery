@@ -1,0 +1,6 @@
+{
+  "name": "MUBA.JEK — Ojek Online Sekayu, Musi Banyuasin",
+  "description": "Aplikasi ojek online MUBA.JEK untuk masyarakat Sekayu, Musi Banyuasin. Pesan ojek mudah, hitung ongkos otomatis, pembayaran biaya layanan QRIS & DANA, serta dashboard orderan driver.",
+  "requestFramePermissions": ["geolocation"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

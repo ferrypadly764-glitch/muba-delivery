@@ -1,0 +1,884 @@
+{
+  "entities": {
+    "AdminUser": {
+      "title": "AdminUser",
+      "description": "Authorized MUBA.JEK administrator grant document.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the administrator."
+        },
+        "email": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 200,
+          "description": "Verified administrator email."
+        },
+        "role": {
+          "type": "string",
+          "enum": ["admin"],
+          "description": "Fixed administrator role."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when admin access was provisioned."
+        }
+      },
+      "required": ["uid", "email", "role", "createdAt"]
+    },
+    "AppSetting": {
+      "title": "AppSetting",
+      "description": "Public non-PII tariff, branding, and payment receiver configuration for MUBA.JEK, editable only by Admin.",
+      "type": "object",
+      "properties": {
+        "appName": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "regionLabel": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "heroTitle": { "type": "string", "minLength": 1, "maxLength": 140 },
+        "heroSubtitle": { "type": "string", "minLength": 1, "maxLength": 400 },
+        "logoUrl": { "type": "string", "minLength": 1, "maxLength": 500 },
+        "qrisImageUrl": { "type": "string", "minLength": 1, "maxLength": 500 },
+        "adminDanaNumber": { "type": "string", "minLength": 6, "maxLength": 32 },
+        "adminBriBankName": { "type": "string", "minLength": 2, "maxLength": 32 },
+        "adminBriAccountNumber": { "type": "string", "minLength": 6, "maxLength": 40 },
+        "adminName": { "type": "string", "minLength": 2, "maxLength": 80 },
+        "adminRole": { "type": "string", "minLength": 2, "maxLength": 60 },
+        "baseFare0To3Km": { "type": "number" },
+        "extraFarePerKm": { "type": "number" },
+        "foodBaseFare0To3Km": { "type": "number" },
+        "foodExtraFarePerKm": { "type": "number" },
+        "deliveryBaseFare0To3Km": { "type": "number" },
+        "deliveryExtraFarePerKm": { "type": "number" },
+        "feeTier1Max3Km": { "type": "number" },
+        "feeTier2Max7Km": { "type": "number" },
+        "feeTier3Under12Km": { "type": "number" },
+        "feeTier4Above12Km": { "type": "number" },
+        "serviceFee0To2Km": { "type": "number" },
+        "serviceFee2To3_5Km": { "type": "number" },
+        "serviceFee3_5To5_8Km": { "type": "number" },
+        "serviceFee5_8To14Km": { "type": "number" },
+        "serviceFee14To17Km": { "type": "number" },
+        "serviceFee17To18_6Km": { "type": "number" },
+        "serviceFeeAbove18_6Km": { "type": "number" },
+        "landmarks": { "type": "array" },
+        "foodMenu": { "type": "array" },
+        "updatedByUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "appName",
+        "regionLabel",
+        "heroTitle",
+        "heroSubtitle",
+        "adminDanaNumber",
+        "adminBriBankName",
+        "adminBriAccountNumber",
+        "adminName",
+        "adminRole",
+        "baseFare0To3Km",
+        "extraFarePerKm",
+        "foodBaseFare0To3Km",
+        "foodExtraFarePerKm",
+        "deliveryBaseFare0To3Km",
+        "deliveryExtraFarePerKm",
+        "feeTier1Max3Km",
+        "feeTier2Max7Km",
+        "feeTier3Under12Km",
+        "feeTier4Above12Km",
+        "updatedByUid",
+        "updatedAt"
+      ]
+    },
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "User and driver registration profile in /users with role, vehicle info, and selfie photo.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "fullName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "birthPlaceDate": { "type": "string", "minLength": 0, "maxLength": 160 },
+        "phone": { "type": "string", "minLength": 0, "maxLength": 32 },
+        "email": { "type": "string", "minLength": 0, "maxLength": 200 },
+        "plateNumber": { "type": "string", "minLength": 0, "maxLength": 32 },
+        "motorName": { "type": "string", "minLength": 0, "maxLength": 80 },
+        "motorColor": { "type": "string", "minLength": 0, "maxLength": 60 },
+        "selfiePhotoUrl": { "type": "string", "minLength": 0, "maxLength": 350000 },
+        "photoUrl": { "type": "string", "minLength": 0, "maxLength": 1000 },
+        "vehiclePhotoUrl": { "type": "string", "minLength": 0, "maxLength": 1000 },
+        "address": { "type": "string", "minLength": 0, "maxLength": 300 },
+        "role": { "type": "string", "enum": ["customer", "driver"] },
+        "statusUser": { "type": "string", "enum": ["customer", "driver"] },
+        "accountStatus": { "type": "string", "enum": ["active", "blocked_permanent"] },
+        "isBlocked": { "type": "boolean" },
+        "registeredAt": { "type": "string", "maxLength": 40 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "displayName", "role", "createdAt", "updatedAt"]
+    },
+    "UserPrivateInfo": {
+      "title": "UserPrivateInfo",
+      "description": "Isolated PII document for authenticated user contact details.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": { "type": "string", "minLength": 3, "maxLength": 200 },
+        "phone": { "type": "string", "minLength": 0, "maxLength": 32 },
+        "savedAddress": { "type": "string", "minLength": 0, "maxLength": 300 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "email", "updatedAt"]
+    },
+    "SavedLocation": {
+      "title": "SavedLocation",
+      "description": "User-owned saved pickup and destination coordinates synced across sessions in Firebase.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "label": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "address": { "type": "string", "minLength": 1, "maxLength": 300 },
+        "lat": { "type": "number" },
+        "lng": { "type": "number" },
+        "kind": { "type": "string", "enum": ["pickup", "destination", "both"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "uid", "label", "address", "lat", "lng", "createdAt", "updatedAt"]
+    },
+    "OrderRecord": {
+      "title": "OrderRecord",
+      "description": "Full MUBA.JEK order document in /orders containing customer contact, route details, system-calculated fare, and assigned driver name and phone, restricted to the owning customer, assigned driver, or admin.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "orderCode": {
+          "type": "string",
+          "minLength": 6,
+          "maxLength": 24,
+          "pattern": "^MJ-[0-9]{4,8}$"
+        },
+        "customerUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "customerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "driverUid": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 128
+        },
+        "driverId": {
+          "type": ["string", "null"],
+          "description": "Assigned driver UID (null while waiting for a driver)."
+        },
+        "driverName": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 100
+        },
+        "driverPhone": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 32
+        },
+        "serviceType": {
+          "type": "string",
+          "enum": ["BIKE", "GO FOOD", "DELIVERY"]
+        },
+        "cityName": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "customerName": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "customerPhone": { "type": "string", "minLength": 0, "maxLength": 32 },
+        "pickupAddress": { "type": "string", "minLength": 1, "maxLength": 300 },
+        "destinationAddress": { "type": "string", "minLength": 1, "maxLength": 300 },
+        "destAddress": { "type": "string", "minLength": 1, "maxLength": 300 },
+        "pickupLat": { "type": "number" },
+        "pickupLng": { "type": "number" },
+        "destLat": { "type": "number" },
+        "destLng": { "type": "number" },
+        "customerLat": { "type": "number" },
+        "customerLng": { "type": "number" },
+        "driverAcceptLat": { "type": "number" },
+        "driverAcceptLng": { "type": "number" },
+        "driverDistanceMeters": { "type": "number" },
+        "distanceKm": { "type": "number" },
+        "distanceKM": { "type": "number" },
+        "distanceSource": {
+          "type": "string",
+          "enum": ["osrm_openstreetmap", "haversine_gps", "google_distance_matrix", "google_routes"]
+        },
+        "mapyangdipakai": {
+          "type": "string",
+          "enum": ["osm", "Google"]
+        },
+        "mapProvider": {
+          "type": "string",
+          "enum": ["osm", "Google"]
+        },
+        "measurementId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "distanceProof": { "type": "string", "maxLength": 128 },
+        "fareAmount": { "type": "number" },
+        "price": { "type": "number" },
+        "priceLocked": { "type": "boolean" },
+        "foodItems": { "type": "array" },
+        "foodTotalAmount": { "type": "number" },
+        "deliveryNote": { "type": "string", "maxLength": 300 },
+        "serviceFeeAmount": { "type": "number" },
+        "serviceFeePaid": { "type": "boolean" },
+        "paymentMethod": {
+          "type": "string",
+          "enum": ["QRIS DANA", "NO. DANA", "REK. BRI"]
+        },
+        "paymentProofStatus": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "mencariPesan": { "type": "string", "enum": ["sekarang"] },
+        "status": {
+          "type": "string",
+          "enum": ["mencari-driver", "diterima driver", "menunggu", "diproses", "selesai", "dibatalkan"]
+        },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" },
+        "acceptedAt": { "type": "string", "maxLength": 40 },
+        "completedAt": { "type": "string", "maxLength": 40 },
+        "cancelledAt": { "type": "string", "maxLength": 40 },
+        "cancelReason": { "type": "string", "maxLength": 200 }
+      },
+      "required": [
+        "id",
+        "orderCode",
+        "customerUid",
+        "driverUid",
+        "driverName",
+        "driverPhone",
+        "serviceType",
+        "cityName",
+        "customerName",
+        "pickupAddress",
+        "destinationAddress",
+        "distanceKm",
+        "fareAmount",
+        "foodItems",
+        "foodTotalAmount",
+        "serviceFeeAmount",
+        "serviceFeePaid",
+        "paymentMethod",
+        "paymentProofStatus",
+        "mencariPesan",
+        "status",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "OpenDispatchRecord": {
+      "title": "OpenDispatchRecord",
+      "description": "Non-PII public dispatch board entry synchronized atomically with /orders/{orderId} so online drivers see waiting route & fare details in real time without exposing customer phone numbers until accepted.",
+      "type": "object",
+      "properties": {
+        "orderId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "orderCode": {
+          "type": "string",
+          "minLength": 6,
+          "maxLength": 24,
+          "pattern": "^MJ-[0-9]{4,8}$"
+        },
+        "customerUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "customerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "driverUid": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 128
+        },
+        "driverId": {
+          "type": ["string", "null"],
+          "description": "Assigned driver UID (null while waiting for a driver)."
+        },
+        "serviceType": {
+          "type": "string",
+          "enum": ["BIKE", "GO FOOD", "DELIVERY"]
+        },
+        "cityName": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "areaSummary": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "pickupAddress": { "type": "string", "minLength": 1, "maxLength": 300 },
+        "destinationAddress": { "type": "string", "minLength": 1, "maxLength": 300 },
+        "destAddress": { "type": "string", "minLength": 1, "maxLength": 300 },
+        "pickupLat": { "type": "number" },
+        "pickupLng": { "type": "number" },
+        "destLat": { "type": "number" },
+        "destLng": { "type": "number" },
+        "customerLat": { "type": "number" },
+        "customerLng": { "type": "number" },
+        "distanceKm": { "type": "number" },
+        "distanceKM": { "type": "number" },
+        "distanceSource": {
+          "type": "string",
+          "enum": ["osrm_openstreetmap", "haversine_gps", "google_distance_matrix", "google_routes"]
+        },
+        "mapyangdipakai": {
+          "type": "string",
+          "enum": ["osm", "Google"]
+        },
+        "mapProvider": {
+          "type": "string",
+          "enum": ["osm", "Google"]
+        },
+        "measurementId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "fareAmount": { "type": "number" },
+        "price": { "type": "number" },
+        "priceLocked": { "type": "boolean" },
+        "foodTotalAmount": { "type": "number" },
+        "foodItemsSummary": { "type": "string", "maxLength": 300 },
+        "deliveryNote": { "type": "string", "maxLength": 300 },
+        "serviceFeeAmount": { "type": "number" },
+        "paymentMethod": {
+          "type": "string",
+          "enum": ["QRIS DANA", "NO. DANA", "REK. BRI"]
+        },
+        "assignedDriverName": { "type": "string", "minLength": 0, "maxLength": 100 },
+        "priorityDriverUid": { "type": "string", "minLength": 0, "maxLength": 128 },
+        "priorityDriverName": { "type": "string", "minLength": 0, "maxLength": 100 },
+        "turnStartedAt": { "type": "string", "format": "date-time" },
+        "skippedDriverUids": { "type": "array" },
+        "status": {
+          "type": "string",
+          "enum": ["mencari-driver", "diterima driver", "menunggu", "diproses", "selesai", "dibatalkan"]
+        },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" },
+        "completedAt": { "type": "string", "maxLength": 40 },
+        "cancelledAt": { "type": "string", "maxLength": 40 },
+        "cancelReason": { "type": "string", "maxLength": 200 }
+      },
+      "required": [
+        "orderId",
+        "orderCode",
+        "customerUid",
+        "driverUid",
+        "serviceType",
+        "cityName",
+        "areaSummary",
+        "pickupAddress",
+        "destinationAddress",
+        "distanceKm",
+        "fareAmount",
+        "foodTotalAmount",
+        "serviceFeeAmount",
+        "paymentMethod",
+        "status",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "DriverStatus": {
+      "title": "DriverStatus",
+      "description": "Persisted online/offline availability, block status, and contact profile for authenticated drivers in Firestore.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "phone": { "type": "string", "minLength": 0, "maxLength": 32 },
+        "isOnline": { "type": "boolean" },
+        "accountStatus": { "type": "string", "enum": ["active", "blocked_permanent"] },
+        "isBlocked": { "type": "boolean" },
+        "blockedAt": { "type": "string", "maxLength": 40 },
+        "blockedReason": { "type": "string", "maxLength": 400 },
+        "driverLat": { "type": "number" },
+        "driverLng": { "type": "number" },
+        "gpsUpdatedAt": { "type": "string", "format": "date-time" },
+        "systemButtonUnlocked": { "type": "boolean" },
+        "mitraPackageType": {
+          "type": "string",
+          "enum": ["none", "paket_mini", "paket_hemat", "paket_juara", "go_order_admin"]
+        },
+        "mitraPackageStatus": {
+          "type": "string",
+          "enum": ["locked", "active", "expired"]
+        },
+        "mitraPackagePurchasedAt": { "type": "string", "maxLength": 40 },
+        "mitraPackageExpiresAt": { "type": "string", "maxLength": 40 },
+        "mitraPackageExpiresAtMs": { "type": "number" },
+        "mitraPaymentId": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 128
+        },
+        "bukti_pembayaran": { "type": "string", "maxLength": 1000 },
+        "selfiePhotoUrl": { "type": "string", "maxLength": 1000 },
+        "vehiclePhotoUrl": { "type": "string", "maxLength": 1000 },
+        "goOrderProofSig": { "type": "string", "maxLength": 128 },
+        "mitraVerificationMessage": { "type": "string", "maxLength": 200 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "displayName", "isOnline", "updatedAt"]
+    },
+    "DriverPresence": {
+      "title": "DriverPresence",
+      "description": "Non-PII live GPS coordinates (updated every 10s while online) and online presence for Haversine nearest-order matching and 3-minute rotation.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "isOnline": { "type": "boolean" },
+        "lat": { "type": "number" },
+        "lng": { "type": "number" },
+        "gpsUpdatedAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "displayName", "isOnline", "lat", "lng", "gpsUpdatedAt", "updatedAt"]
+    },
+    "DeclinedOrder": {
+      "title": "DeclinedOrder",
+      "description": "Tracks orders explicitly declined by a specific driver so they remain hidden for that driver without canceling for other online drivers.",
+      "type": "object",
+      "properties": {
+        "driverUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "orderId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "declinedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["driverUid", "orderId", "declinedAt"]
+    },
+    "PaymentVerification": {
+      "title": "PaymentVerification",
+      "description": "Audit log of real server-verified and rejected customer service fee payment screenshots stored in Firebase Firestore.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "paymentMethod": {
+          "type": "string",
+          "enum": ["QRIS DANA", "NO. DANA", "REK. BRI"]
+        },
+        "expectedAmount": { "type": "number" },
+        "status": {
+          "type": "string",
+          "enum": ["verified", "rejected"]
+        },
+        "reason": { "type": "string", "maxLength": 400 },
+        "proofHash": { "type": "string", "maxLength": 128 },
+        "rejectionCode": { "type": "string", "maxLength": 64 },
+        "receiptTimestampText": { "type": "string", "maxLength": 64 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "id",
+        "uid",
+        "paymentMethod",
+        "expectedAmount",
+        "status",
+        "reason",
+        "proofHash",
+        "createdAt"
+      ]
+    },
+    "PaymentRecord": {
+      "title": "PaymentRecord",
+      "description": "User-scoped single-use verified service fee payment record.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "userId": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "expectedAmount": { "type": "number" },
+        "paymentStatus": { "type": "string", "enum": ["pending", "verified", "rejected"] },
+        "used": { "type": "boolean" },
+        "transactionId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "proofHash": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "proofFileName": { "type": "string", "maxLength": 200 },
+        "paymentMethod": { "type": "string", "enum": ["QRIS DANA", "NO. DANA", "REK. BRI"] },
+        "bukti_pembayaran": { "type": "string", "maxLength": 1000 },
+        "receiptTimestampText": { "type": "string", "maxLength": 64 },
+        "verifiedServerAt": { "type": "string", "maxLength": 40 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" },
+        "verifiedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "userId", "expectedAmount", "paymentStatus", "used", "transactionId", "proofHash", "paymentMethod", "createdAt", "updatedAt", "verifiedAt"]
+    },
+    "UsedTransaction": {
+      "title": "UsedTransaction",
+      "description": "Immutable 1-time lock for verified transaction IDs / DANA reference numbers.",
+      "type": "object",
+      "properties": {
+        "txKey": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "transactionId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "userId": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "paymentId": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "expectedAmount": { "type": "number" },
+        "verifiedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["txKey", "transactionId", "userId", "paymentId", "expectedAmount", "verifiedAt"]
+    },
+    "UsedProofImage": {
+      "title": "UsedProofImage",
+      "description": "Immutable 1-time lock for SHA-256 hashes of verified payment screenshot images.",
+      "type": "object",
+      "properties": {
+        "proofHash": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "proofFileName": { "type": "string", "maxLength": 200 },
+        "userId": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "paymentId": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "txKey": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "verifiedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["proofHash", "proofFileName", "userId", "paymentId", "txKey", "verifiedAt"]
+    },
+    "DistanceMeasurement": {
+      "title": "DistanceMeasurement",
+      "description": "Immutable automatic route distance measurement record verified and persisted in Firebase.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "orderId": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "userId": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "pickupLat": { "type": "number" },
+        "pickupLng": { "type": "number" },
+        "destLat": { "type": "number" },
+        "destLng": { "type": "number" },
+        "distanceKm": { "type": "number" },
+        "distanceLocked": { "type": "boolean" },
+        "measurementSource": {
+          "type": "string",
+          "enum": ["osrm_openstreetmap", "haversine_gps", "google_distance_matrix"]
+        },
+        "fareAmount": { "type": "number" },
+        "serviceFeeAmount": { "type": "number" },
+        "distanceProof": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "id",
+        "orderId",
+        "userId",
+        "pickupLat",
+        "pickupLng",
+        "destLat",
+        "destLng",
+        "distanceKm",
+        "distanceLocked",
+        "measurementSource",
+        "fareAmount",
+        "serviceFeeAmount",
+        "createdAt"
+      ]
+    },
+    "CustomerReport": {
+      "title": "CustomerReport",
+      "description": "Customer safety and misconduct reports against drivers submitted for Admin review and permanent account blocking.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "customerUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "customerName": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "customerEmail": { "type": "string", "maxLength": 200 },
+        "driverUid": { "type": "string", "maxLength": 128 },
+        "driverName": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "driverPhone": { "type": "string", "maxLength": 32 },
+        "orderId": { "type": "string", "maxLength": 128 },
+        "orderCode": { "type": "string", "minLength": 1, "maxLength": 32 },
+        "reportContent": { "type": "string", "minLength": 1, "maxLength": 1000 },
+        "status": {
+          "type": "string",
+          "enum": ["belum di tindak", "sudah di BLOKIR"]
+        },
+        "actionByUid": { "type": "string", "maxLength": 128 },
+        "actionAt": { "type": "string", "maxLength": 40 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "id",
+        "customerUid",
+        "customerName",
+        "driverUid",
+        "driverName",
+        "orderCode",
+        "reportContent",
+        "status",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "ShareLinkRecord": {
+      "title": "ShareLinkRecord",
+      "description": "Firebase-persisted public, dedicated customer, and dedicated driver share links generated from the MUBA.JEK Admin panel.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "linkType": {
+          "type": "string",
+          "enum": ["public", "customer", "driver"]
+        },
+        "title": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "url": { "type": "string", "minLength": 1, "maxLength": 500 },
+        "createdByUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "active": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "linkType", "title", "url", "createdByUid", "active", "createdAt", "updatedAt"]
+    },
+    "DriverPackage": {
+      "title": "DriverPackage",
+      "description": "Firebase-persisted Driver Mitra package catalog (Paket MINI, Paket HEMAT, Paket JUARA).",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "enum": ["paket_mini", "paket_hemat", "paket_juara"]
+        },
+        "title": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "price": { "type": "number" },
+        "priceLabel": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "durationLabel": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "durationMs": { "type": "number" },
+        "description": { "type": "string", "minLength": 1, "maxLength": 300 },
+        "active": { "type": "boolean" },
+        "updatedByUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "title", "price", "priceLabel", "durationLabel", "durationMs", "description", "active", "updatedByUid", "updatedAt"]
+    },
+    "DriverPackageOrder": {
+      "title": "DriverPackageOrder",
+      "description": "Persisted Mitra package purchase and Admin GO ORDER activation log per driver in Firebase Firestore.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "driverUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "driverName": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "driverPhone": { "type": "string", "maxLength": 32 },
+        "packageId": {
+          "type": "string",
+          "enum": ["paket_mini", "paket_hemat", "paket_juara", "go_order_admin"]
+        },
+        "packageTitle": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "price": { "type": "number" },
+        "durationLabel": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "paymentMethod": {
+          "type": "string",
+          "enum": ["QRIS DANA", "NO. DANA", "REK. BRI", "GO ORDER ADMIN"]
+        },
+        "paymentId": { "type": "string", "maxLength": 128 },
+        "bukti_pembayaran": { "type": "string", "maxLength": 1000 },
+        "goOrderProofSig": { "type": "string", "maxLength": 128 },
+        "status": {
+          "type": "string",
+          "enum": ["active", "expired"]
+        },
+        "purchasedAt": { "type": "string", "maxLength": 40 },
+        "expiresAt": { "type": "string", "maxLength": 40 },
+        "expiresAtMs": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "driverUid", "driverName", "packageId", "packageTitle", "price", "durationLabel", "paymentMethod", "status", "purchasedAt", "createdAt", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/admins/{adminUid}": {
+      "schema": { "$ref": "#/entities/AdminUser" },
+      "description": "Administrator registry for MUBA.JEK."
+    },
+    "/appSettings/{settingId}": {
+      "schema": { "$ref": "#/entities/AppSetting" },
+      "description": "App-wide pricing and payment settings (document ID: public), writable only by Admin."
+    },
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Non-PII public user profile for customers and drivers."
+    },
+    "/users/{userId}/private/{docId}": {
+      "schema": { "$ref": "#/entities/UserPrivateInfo" },
+      "description": "Isolated PII storage for authenticated user email, phone, and saved address."
+    },
+    "/users/{userId}/savedLocations/{locationId}": {
+      "schema": { "$ref": "#/entities/SavedLocation" },
+      "description": "Saved customer pickup and destination locations with locked Google Maps / GPS coordinates."
+    },
+    "/orders/{orderId}": {
+      "schema": { "$ref": "#/entities/OrderRecord" },
+      "description": "Customer ride/food/delivery orders with PII restricted to owning customer, assigned driver, or admin."
+    },
+    "/openDispatch/{orderId}": {
+      "schema": { "$ref": "#/entities/OpenDispatchRecord" },
+      "description": "Non-PII open dispatch queue synchronized atomically with /orders/{orderId}."
+    },
+    "/drivers/{driverId}": {
+      "schema": { "$ref": "#/entities/DriverStatus" },
+      "description": "Driver GO ONLINE / GO OFFLINE persistence state, block state, and driver contact in Firestore."
+    },
+    "/driverPresence/{driverId}": {
+      "schema": { "$ref": "#/entities/DriverPresence" },
+      "description": "Non-PII live GPS coordinates for online drivers updated every 10 seconds."
+    },
+    "/drivers/{driverId}/declinedOrders/{orderId}": {
+      "schema": { "$ref": "#/entities/DeclinedOrder" },
+      "description": "Per-driver declined order markers so declining does not block other online drivers."
+    },
+    "/driverPackages/{packageId}": {
+      "schema": { "$ref": "#/entities/DriverPackage" },
+      "description": "Firebase-persisted Driver Mitra package definitions (Paket MINI, Paket HEMAT, Paket JUARA)."
+    },
+    "/driverPackageOrders/{recordId}": {
+      "schema": { "$ref": "#/entities/DriverPackageOrder" },
+      "description": "Driver Mitra package subscription and GO ORDER Admin activation records persisted in Firestore."
+    },
+    "/paymentVerifications/{attemptId}": {
+      "schema": { "$ref": "#/entities/PaymentVerification" },
+      "description": "Audit log of strict server-side payment proof verifications and rejections."
+    },
+    "/payments/{paymentId}": {
+      "schema": { "$ref": "#/entities/PaymentRecord" },
+      "description": "Per-user verified single-use service fee payment records."
+    },
+    "/usedTransactions/{txKey}": {
+      "schema": { "$ref": "#/entities/UsedTransaction" },
+      "description": "Immutable registry of verified transaction IDs to enforce 1x use."
+    },
+    "/usedProofImages/{proofHash}": {
+      "schema": { "$ref": "#/entities/UsedProofImage" },
+      "description": "Immutable registry of verified payment image SHA-256 hashes to prevent cross-user photo reuse."
+    },
+    "/distanceMeasurements/{measurementId}": {
+      "schema": { "$ref": "#/entities/DistanceMeasurement" },
+      "description": "Immutable automatic route distance measurements synchronized with orders."
+    },
+    "/customerReports/{reportId}": {
+      "schema": { "$ref": "#/entities/CustomerReport" },
+      "description": "Customer safety & driver misconduct reports reviewed by Admin."
+    },
+    "/shareLinks/{linkId}": {
+      "schema": { "$ref": "#/entities/ShareLinkRecord" },
+      "description": "Admin-managed public, dedicated customer, and dedicated driver application share links synchronized via Firebase."
+    }
+  }
+}
