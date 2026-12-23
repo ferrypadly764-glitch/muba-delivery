@@ -16,6 +16,7 @@ import {
   linkWithPopup,
   OAuthCredential,
   onAuthStateChanged,
+  sendEmailVerification,
   signInWithEmailAndPassword,
   signInWithPopup,
   signOut,
@@ -46,10 +47,14 @@ export interface AuthActionResult {
   ok: boolean;
   error?: string;
   role?: FirebaseUserRole;
+  emailVerified?: boolean;
+  verificationSent?: boolean;
+  message?: string;
 }
 
 interface FirebaseContextValue {
   user: User | null;
+  emailVerified: boolean;
   authReady: boolean;
   userRole: FirebaseUserRole;
   userProfile: RegisteredUserRecord | null;
@@ -65,6 +70,11 @@ interface FirebaseContextValue {
     email: string,
     password: string
   ) => Promise<AuthActionResult>;
+  resendVerificationEmail: () => Promise<{ ok: boolean; message: string }>;
+  refreshVerificationStatus: () => Promise<{
+    emailVerified: boolean;
+    user: User | null;
+  }>;
   upgradeToDriver: () => Promise<AuthActionResult>;
   signOutGoogle: () => Promise<void>;
   triggerBlockedSignOut: (reason?: string) => Promise<void>;
@@ -161,6 +171,7 @@ function parseUserProfileSnapshot(
 
 export function FirebaseProvider({ children }: { children: ReactNode }) {
   const [user, setUser] = useState<User | null>(null);
+  const [emailVerified, setEmailVerified] = useState(false);
   const [authReady, setAuthReady] = useState(false);
   const [userRole, setUserRole] = useState<FirebaseUserRole>('customer');
   const [userProfile, setUserProfile] = useState<RegisteredUserRecord | null>(
@@ -381,6 +392,7 @@ export function FirebaseProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     const unsub = onAuthStateChanged(auth, async (nextUser) => {
       if (nextUser) {
+        setEmailVerified(Boolean(nextUser.emailVerified));
         setIsCloudAdmin(isFirebaseAdminUser(nextUser));
         try {
           const result = await syncUserDocument(nextUser);
@@ -390,15 +402,18 @@ export function FirebaseProvider({ children }: { children: ReactNode }) {
             auth.currentUser.uid === nextUser.uid
           ) {
             setUser(nextUser);
+            setEmailVerified(Boolean(auth.currentUser.emailVerified));
           }
         } catch (err) {
           console.error('Firebase profile sync failed:', err);
           if (auth.currentUser && auth.currentUser.uid === nextUser.uid) {
             setUser(nextUser);
+            setEmailVerified(Boolean(auth.currentUser.emailVerified));
           }
         }
       } else {
         setUser(null);
+        setEmailVerified(false);
         setUserProfile(null);
         setIsCloudAdmin(false);
         setUserRole('customer');
@@ -491,6 +506,7 @@ export function FirebaseProvider({ children }: { children: ReactNode }) {
             return null;
           }
           setUser(signedUser);
+          setEmailVerified(Boolean(signedUser.emailVerified));
           return signedUser;
         }
         return null;
@@ -698,7 +714,23 @@ export function FirebaseProvider({ children }: { children: ReactNode }) {
           registrationInProgressRef.current.delete(uid);
         }
 
-        return { ok: true, role: 'driver' };
+        let verificationSent = false;
+        if (!createdUser.emailVerified) {
+          verificationSent = await sendEmailVerification(createdUser)
+            .then(() => true)
+            .catch(() => false);
+        }
+        setEmailVerified(Boolean(createdUser.emailVerified));
+
+        return {
+          ok: true,
+          role: 'driver',
+          emailVerified: createdUser.emailVerified,
+          verificationSent,
+          message: !createdUser.emailVerified
+            ? 'Cek email untuk verifikasi, setelah verifikasi baru bisa Simpan'
+            : undefined,
+        };
       } catch (error) {
         if (createdNewAuthUser) {
           await signOut(auth).catch(() => {});
@@ -738,15 +770,29 @@ export function FirebaseProvider({ children }: { children: ReactNode }) {
           pendingGoogleCredRef.current = null;
           await linkWithCredential(cred.user, googleCred).catch(() => {});
         }
-        const res = await syncUserDocument(cred.user);
+        await cred.user.reload().catch(() => {});
+        await cred.user.getIdToken(true).catch(() => {});
+
+        const activeSignedUser = auth.currentUser || cred.user;
+        const res = await syncUserDocument(activeSignedUser);
         if (!res.allowed) {
           return {
             ok: false,
             error: BLOCKED_DRIVER_LOGIN_ERROR,
           };
         }
-        setUser(cred.user);
-        return { ok: true, role: res.role };
+        const verified = Boolean(activeSignedUser.emailVerified);
+        setUser(activeSignedUser);
+        setEmailVerified(verified);
+        setIsCloudAdmin(isFirebaseAdminUser(activeSignedUser));
+        return {
+          ok: true,
+          role: res.role,
+          emailVerified: verified,
+          message: !verified
+            ? 'Cek email untuk verifikasi, setelah verifikasi baru bisa Simpan'
+            : undefined,
+        };
       } catch (error) {
         const friendly = mapFirebaseAuthError(error, 'login');
         setAuthError(friendly);
@@ -757,6 +803,63 @@ export function FirebaseProvider({ children }: { children: ReactNode }) {
     },
     [syncUserDocument]
   );
+
+  const resendVerificationEmail = useCallback(async (): Promise<{
+    ok: boolean;
+    message: string;
+  }> => {
+    const active = auth.currentUser;
+    if (!active) {
+      return {
+        ok: false,
+        message: 'Belum ada akun Firebase yang login.',
+      };
+    }
+    await active.reload().catch(() => {});
+    if (active.emailVerified) {
+      await active.getIdToken(true).catch(() => {});
+      setUser(auth.currentUser);
+      setEmailVerified(true);
+      setIsCloudAdmin(isFirebaseAdminUser(active));
+      return {
+        ok: true,
+        message: 'Email sudah terverifikasi! Status Simpan sudah siap.',
+      };
+    }
+    try {
+      await sendEmailVerification(active);
+      return {
+        ok: true,
+        message:
+          'Email verifikasi sudah dikirim. Cek email untuk verifikasi, setelah verifikasi baru bisa Simpan.',
+      };
+    } catch (err) {
+      const msg =
+        err instanceof Error
+          ? err.message
+          : 'Gagal mengirim email verifikasi. Coba lagi sebentar.';
+      return { ok: false, message: msg };
+    }
+  }, []);
+
+  const refreshVerificationStatus = useCallback(async (): Promise<{
+    emailVerified: boolean;
+    user: User | null;
+  }> => {
+    const active = auth.currentUser;
+    if (!active) {
+      setEmailVerified(false);
+      return { emailVerified: false, user: null };
+    }
+    await active.reload().catch(() => {});
+    await active.getIdToken(true).catch(() => {});
+    const refreshed = auth.currentUser || active;
+    const verified = Boolean(refreshed.emailVerified);
+    setUser(refreshed);
+    setEmailVerified(verified);
+    setIsCloudAdmin(isFirebaseAdminUser(refreshed));
+    return { emailVerified: verified, user: refreshed };
+  }, []);
 
   const upgradeToDriver = useCallback(async (): Promise<AuthActionResult> => {
     const activeUser = user || auth.currentUser;
@@ -800,6 +903,7 @@ export function FirebaseProvider({ children }: { children: ReactNode }) {
     try {
       await signOut(auth);
       setUser(null);
+      setEmailVerified(false);
       setUserProfile(null);
       setIsCloudAdmin(false);
       setUserRole('customer');
@@ -820,6 +924,7 @@ export function FirebaseProvider({ children }: { children: ReactNode }) {
       // Ignore sign-out errors
     }
     setUser(null);
+    setEmailVerified(false);
     setUserProfile(null);
     setIsCloudAdmin(false);
     setUserRole('customer');
@@ -861,6 +966,7 @@ export function FirebaseProvider({ children }: { children: ReactNode }) {
     <FirebaseContext.Provider
       value={{
         user,
+        emailVerified,
         authReady,
         userRole,
         userProfile,
@@ -871,6 +977,8 @@ export function FirebaseProvider({ children }: { children: ReactNode }) {
         signInWithGoogle,
         registerWithEmailAndPassword,
         loginWithEmailAndPassword,
+        resendVerificationEmail,
+        refreshVerificationStatus,
         upgradeToDriver,
         signOutGoogle,
         triggerBlockedSignOut,

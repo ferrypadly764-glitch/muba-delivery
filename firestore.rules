@@ -899,12 +899,21 @@ service cloud.firestore {
 
     // App Settings
     match /appSettings/{settingId} {
-      allow get: if isValidId(settingId) && settingId == 'public' && isSignedIn();
-      allow list: if isSignedIn();
-      allow create, update: if isSignedIn()
+      allow read: if isSignedIn();
+      allow write: if isSignedIn()
         && isValidId(settingId)
         && settingId == 'public'
-        && isValidAppSetting(incoming());
+        && 'email_verified' in request.auth.token
+        && request.auth.token.email_verified == true
+        && (
+          request.auth.uid == 'K8hxqkCipMesRtmEc0J6RFKh06Z2'
+          || request.auth.uid == 'K8hxqCipRmtEcOJ6RFKhO6Z2'
+          || (
+            'email' in request.auth.token
+            && request.auth.token.email is string
+            && request.auth.token.email.lower() == 'ferrypadly764@gmail.com'
+          )
+        );
       allow delete: if false;
     }
 

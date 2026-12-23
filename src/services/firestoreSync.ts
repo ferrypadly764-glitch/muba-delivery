@@ -256,7 +256,23 @@ export async function saveAppSettingsToFirestore(
   config: AppConfig
 ): Promise<AppConfig> {
   const path = 'appSettings/public';
-  const uid = sanitizeId(auth.currentUser?.uid || user.uid);
+  const activeUser = auth.currentUser || user;
+  if (!activeUser) {
+    throw new Error(
+      'Belum login Firebase (auth.currentUser == null). Silakan login Google / Email terverifikasi terlebih dahulu.'
+    );
+  }
+
+  await activeUser.reload().catch(() => {});
+  if (!activeUser.emailVerified) {
+    throw new Error(
+      `Email belum terverifikasi (UID: ${activeUser.uid}, email: ${activeUser.email || '-'}, emailVerified: ${String(activeUser.emailVerified)}).`
+    );
+  }
+  await activeUser.getIdToken(true).catch(() => {});
+
+  const uid = sanitizeId(activeUser.uid);
+  const updatedByEmail = (activeUser.email || '').trim().toLowerCase().slice(0, 200);
   const clampFee = (v: unknown, fallback: number) => {
     const n = Number(v);
     return Number.isFinite(n) ? Math.max(0, Math.round(n)) : fallback;
@@ -287,39 +303,6 @@ export async function saveAppSettingsToFirestore(
       };
     });
 
-  const cleanFoodMenu = (config.foodMenu || []).slice(0, 50).map((f, idx) => {
-    const item: Record<string, unknown> = {
-      id: clampStr(f?.id, 80, `menu_${idx + 1}`),
-      name: clampStr(f?.name, 140, 'Menu MUBA.JEK'),
-      category: clampStr(f?.category, 80, 'Kuliner'),
-      price: clampFee(f?.price, 0),
-      description: clampStr(f?.description, 500, ''),
-    };
-    if (
-      typeof f?.imageUrl === 'string' &&
-      isRemoteOrAssetUrl(f.imageUrl) &&
-      f.imageUrl.length <= 500
-    ) {
-      item.imageUrl = f.imageUrl;
-    }
-    if (typeof f?.storeName === 'string' && f.storeName.trim()) {
-      item.storeName = clampStr(f.storeName, 140);
-    }
-    if (f?.location && typeof f.location === 'object') {
-      const locLat = Number(f.location.lat);
-      const locLng = Number(f.location.lng);
-      item.location = {
-        village: clampStr(f.location.village, 100),
-        district: clampStr(f.location.district, 100),
-        cityRegency: clampStr(f.location.cityRegency, 100),
-        province: clampStr(f.location.province, 100),
-        ...(Number.isFinite(locLat) ? { lat: locLat } : {}),
-        ...(Number.isFinite(locLng) ? { lng: locLng } : {}),
-      };
-    }
-    return item;
-  });
-
   const payload: Record<string, unknown> = {
     appName: clampStr(config.appName, 60, 'MUBA.JEK'),
     regionLabel: clampStr(config.regionLabel, 120, 'Sekayu, Musi Banyuasin'),
@@ -348,8 +331,8 @@ export async function saveAppSettingsToFirestore(
     serviceFee17To18_6Km: clampFee(config.serviceFee17To18_6Km, 7000),
     serviceFeeAbove18_6Km: clampFee(config.serviceFeeAbove18_6Km, 10000),
     landmarks: cleanLandmarks,
-    foodMenu: cleanFoodMenu,
     updatedByUid: uid,
+    updatedByEmail,
     updatedAt: serverTimestamp(),
   };
 
@@ -416,58 +399,36 @@ export async function saveAdminPinToFirestore(
   newPin: string
 ): Promise<string> {
   const path = 'appSettings/public';
-  const uid = sanitizeId(auth.currentUser?.uid || user.uid);
+  const activeUser = auth.currentUser || user;
+  if (!activeUser) {
+    throw new Error(
+      'Belum login Firebase (auth.currentUser == null). Silakan login Google / Email terverifikasi terlebih dahulu.'
+    );
+  }
+  await activeUser.reload().catch(() => {});
+  if (!activeUser.emailVerified) {
+    throw new Error(
+      `Email belum terverifikasi (UID: ${activeUser.uid}, email: ${activeUser.email || '-'}, emailVerified: ${String(activeUser.emailVerified)}).`
+    );
+  }
+  await activeUser.getIdToken(true).catch(() => {});
+
+  const uid = sanitizeId(activeUser.uid);
+  const updatedByEmail = (activeUser.email || '').trim().toLowerCase().slice(0, 200);
   const cleanPin = clampStr(newPin, 64);
   const settingsRef = doc(db, 'appSettings', 'public');
 
   try {
-    const snap = await getDoc(settingsRef);
-    const requiredKeys = [
-      'appName',
-      'regionLabel',
-      'heroTitle',
-      'heroSubtitle',
-      'adminDanaNumber',
-      'adminBriBankName',
-      'adminBriAccountNumber',
-      'adminName',
-      'adminRole',
-      'baseFare0To3Km',
-      'extraFarePerKm',
-      'foodBaseFare0To3Km',
-      'foodExtraFarePerKm',
-      'deliveryBaseFare0To3Km',
-      'deliveryExtraFarePerKm',
-      'feeTier1Max3Km',
-      'feeTier2Max7Km',
-      'feeTier3Under12Km',
-      'feeTier4Above12Km',
-    ];
-    const existingData = snap.exists()
-      ? (snap.data() as Record<string, unknown>)
-      : null;
-    const hasAllRequired =
-      existingData !== null &&
-      requiredKeys.every((key) => existingData[key] !== undefined);
-
-    if (hasAllRequired) {
-      await setDoc(
-        settingsRef,
-        {
-          adminPin: cleanPin,
-          updatedByUid: uid,
-          updatedAt: serverTimestamp(),
-        },
-        { merge: true }
-      );
-      return cleanPin;
-    }
-
-    await saveAppSettingsToFirestore(user, {
-      ...DEFAULT_APP_CONFIG,
-      ...(existingData ? (existingData as Partial<AppConfig>) : {}),
-      adminPin: cleanPin,
-    });
+    await setDoc(
+      settingsRef,
+      {
+        adminPin: cleanPin,
+        updatedByUid: uid,
+        updatedByEmail,
+        updatedAt: serverTimestamp(),
+      },
+      { merge: true }
+    );
     return cleanPin;
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, path);

@@ -31,11 +31,12 @@ export function AuthModal({
   onAuthSuccess,
 }: AuthModalProps) {
   const {
-    authBusy,
     authError,
     clearAuthError,
     loginWithEmailAndPassword,
     registerWithEmailAndPassword,
+    resendVerificationEmail,
+    refreshVerificationStatus,
     signInWithGoogle,
   } = useFirebase();
 
@@ -43,6 +44,11 @@ export function AuthModal({
   const [loginMethod, setLoginMethod] = useState<'email' | 'google'>('email');
   const [localError, setLocalError] = useState('');
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const [verificationNotice, setVerificationNotice] = useState('');
+  const [verificationFeedback, setVerificationFeedback] = useState('');
+  const [verificationBusy, setVerificationBusy] = useState(false);
+  const [pendingRoleAfterVerify, setPendingRoleAfterVerify] =
+    useState<FirebaseUserRole>('driver');
 
   // Login form state
   const [loginEmail, setLoginEmail] = useState('');
@@ -72,6 +78,9 @@ export function AuthModal({
       setLoginMethod('email');
       setLocalError('');
       setIsSubmitting(false);
+      setVerificationNotice('');
+      setVerificationFeedback('');
+      setVerificationBusy(false);
       clearAuthError();
     }
     wasOpenRef.current = open;
@@ -166,6 +175,15 @@ export function AuthModal({
     try {
       const res = await loginWithEmailAndPassword(loginEmail, loginPassword);
       if (res.ok) {
+        if (res.emailVerified === false) {
+          setPendingRoleAfterVerify(res.role || 'customer');
+          setVerificationFeedback('');
+          setVerificationNotice(
+            res.message ||
+              'Cek email untuk verifikasi, setelah verifikasi baru bisa Simpan'
+          );
+          return;
+        }
         onAuthSuccess?.(res.role || 'customer');
         onClose();
       } else {
@@ -282,6 +300,15 @@ export function AuthModal({
       });
 
       if (res.ok) {
+        if (res.emailVerified === false) {
+          setPendingRoleAfterVerify(res.role || 'driver');
+          setVerificationFeedback('');
+          setVerificationNotice(
+            res.message ||
+              'Cek email untuk verifikasi, setelah verifikasi baru bisa Simpan'
+          );
+          return;
+        }
         onAuthSuccess?.(res.role || 'driver');
         onClose();
       } else {
@@ -332,6 +359,91 @@ export function AuthModal({
         </div>
 
         <div className="p-5 space-y-4">
+          {verificationNotice ? (
+            <div className="space-y-4">
+              <div className="bg-amber-50 border-2 border-amber-400 rounded-2xl p-4 space-y-2">
+                <div className="flex items-start gap-2.5">
+                  <Mail className="w-5 h-5 text-amber-800 shrink-0 mt-0.5" />
+                  <div className="space-y-1">
+                    <p className="text-sm font-extrabold text-amber-950">
+                      Verifikasi Email Diperlukan
+                    </p>
+                    <p className="text-xs font-bold text-amber-900 leading-relaxed">
+                      {verificationNotice}
+                    </p>
+                  </div>
+                </div>
+              </div>
+
+              {verificationFeedback && (
+                <div className="bg-slate-50 border border-slate-200 rounded-xl p-3 text-xs font-semibold text-slate-800">
+                  {verificationFeedback}
+                </div>
+              )}
+
+              <div className="space-y-2.5">
+                <button
+                  type="button"
+                  disabled={verificationBusy}
+                  onClick={async () => {
+                    setVerificationBusy(true);
+                    setVerificationFeedback('');
+                    try {
+                      const status = await refreshVerificationStatus();
+                      if (status.emailVerified) {
+                        onAuthSuccess?.(pendingRoleAfterVerify);
+                        onClose();
+                      } else {
+                        setVerificationFeedback(
+                          'Email masih belum terverifikasi. Klik link verifikasi di kotak masuk / spam email Anda, lalu tekan tombol ini lagi.'
+                        );
+                      }
+                    } finally {
+                      setVerificationBusy(false);
+                    }
+                  }}
+                  className="w-full min-h-[46px] px-4 py-2.5 rounded-2xl bg-teal-700 hover:bg-teal-800 disabled:opacity-70 text-white text-xs sm:text-sm font-extrabold inline-flex items-center justify-center gap-2"
+                >
+                  {verificationBusy ? (
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                  ) : (
+                    <CheckCircle2 className="w-4 h-4" />
+                  )}
+                  <span>Saya Sudah Verifikasi (Cek Ulang)</span>
+                </button>
+
+                <button
+                  type="button"
+                  disabled={verificationBusy}
+                  onClick={async () => {
+                    setVerificationBusy(true);
+                    setVerificationFeedback('');
+                    try {
+                      const sent = await resendVerificationEmail();
+                      setVerificationFeedback(sent.message);
+                    } finally {
+                      setVerificationBusy(false);
+                    }
+                  }}
+                  className="w-full min-h-[44px] px-4 py-2 rounded-2xl bg-amber-100 hover:bg-amber-200 disabled:opacity-70 text-amber-950 border border-amber-300 text-xs font-extrabold"
+                >
+                  Kirim Ulang Email Verifikasi
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    onAuthSuccess?.(pendingRoleAfterVerify);
+                    onClose();
+                  }}
+                  className="w-full min-h-[42px] px-4 py-2 rounded-2xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold"
+                >
+                  Tutup &amp; Masuk Aplikasi (Simpan Admin tetap terkunci sampai verifikasi)
+                </button>
+              </div>
+            </div>
+          ) : (
+          <>
           {/* Switch Tabs */}
           <div className="grid grid-cols-2 gap-1.5 bg-slate-100 p-1 rounded-2xl">
             <button
@@ -841,6 +953,8 @@ export function AuthModal({
                 </div>
               )}
             </form>
+          )}
+          </>
           )}
         </div>
       </div>

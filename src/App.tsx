@@ -1,5 +1,4 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { signInAnonymously } from 'firebase/auth';
 import {
   AlertTriangle,
   Bike,
@@ -1018,10 +1017,17 @@ export default function App() {
     if (!adminToken || isPublicShareMode) {
       return false;
     }
-    let activeUser = auth.currentUser || user;
+    const activeUser = auth.currentUser || user;
     if (!activeUser) {
-      const anonCred = await signInAnonymously(auth);
-      activeUser = anonCred.user;
+      throw new Error(
+        'Login Firebase dulu dengan Google / Email yang sudah terverifikasi. PIN Admin saja tidak cukup untuk Simpan.'
+      );
+    }
+    await activeUser.reload().catch(() => {});
+    if (!activeUser.emailVerified) {
+      throw new Error(
+        `Email belum terverifikasi (UID: ${activeUser.uid}, emailVerified: ${String(activeUser.emailVerified)}). Cek email untuk verifikasi terlebih dahulu.`
+      );
     }
     const savedConfig = await withFirestoreTimeout(
       saveAppSettingsToFirestore(activeUser, nextConfig),
@@ -1035,10 +1041,17 @@ export default function App() {
     if (!adminToken || isPublicShareMode) {
       return false;
     }
-    let activeUser = auth.currentUser || user;
+    const activeUser = auth.currentUser || user;
     if (!activeUser) {
-      const anonCred = await signInAnonymously(auth);
-      activeUser = anonCred.user;
+      throw new Error(
+        'Login Firebase dulu dengan Google / Email yang sudah terverifikasi. PIN Admin saja tidak cukup untuk Simpan.'
+      );
+    }
+    await activeUser.reload().catch(() => {});
+    if (!activeUser.emailVerified) {
+      throw new Error(
+        `Email belum terverifikasi (UID: ${activeUser.uid}, emailVerified: ${String(activeUser.emailVerified)}). Cek email untuk verifikasi terlebih dahulu.`
+      );
     }
     await withFirestoreTimeout(
       saveAppSettingsToFirestore(activeUser, DEFAULT_APP_CONFIG),

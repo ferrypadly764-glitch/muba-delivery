@@ -1,5 +1,9 @@
 import { ChangeEvent, FormEvent, useEffect, useState } from 'react';
-import { signInAnonymously } from 'firebase/auth';
+import {
+  onAuthStateChanged,
+  sendEmailVerification,
+  User as FirebaseAuthUser,
+} from 'firebase/auth';
 import {
   AlertCircle,
   Ban,
@@ -69,35 +73,6 @@ import {
   formatFirestoreSaveError,
   withFirestoreTimeout,
 } from '../utils/firestoreWriteGuard';
-
-const LEGACY_ADMIN_PIN_KEYS = [
-  'mubajek_admin_pin',
-  'adminPin',
-  'admin_pin',
-  'ADMIN_PIN',
-] as const;
-
-function getLegacyLocalStorageAdminPin(): string {
-  try {
-    for (const key of LEGACY_ADMIN_PIN_KEYS) {
-      const value = localStorage.getItem(key);
-      if (value && value.trim()) {
-        return value.trim();
-      }
-    }
-  } catch {
-    // Ignore storage access errors
-  }
-  return '';
-}
-
-function setLegacyLocalStorageAdminPin(pin: string): void {
-  try {
-    localStorage.setItem('mubajek_admin_pin', pin);
-  } catch {
-    // Ignore storage access errors
-  }
-}
 
 interface AdminPageProps {
   config: AppConfig;
@@ -176,7 +151,14 @@ export function AdminPage({
 }: AdminPageProps) {
   const [statusLoading, setStatusLoading] = useState(true);
   const [isConfigured, setIsConfigured] = useState(true);
-  const [isEnvManaged, setIsEnvManaged] = useState(false);
+  const [firebaseUser, setFirebaseUser] = useState<FirebaseAuthUser | null>(
+    auth.currentUser
+  );
+  const [firebaseEmailVerified, setFirebaseEmailVerified] = useState<boolean>(
+    Boolean(auth.currentUser?.emailVerified)
+  );
+  const [authStatusBusy, setAuthStatusBusy] = useState(false);
+  const [authStatusFeedback, setAuthStatusFeedback] = useState('');
 
   const [pinInput, setPinInput] = useState('');
   const [confirmClaimPin, setConfirmClaimPin] = useState('');
@@ -256,11 +238,28 @@ export function AdminPage({
     setDraft(config);
   }, [config]);
 
-  const ensureAdminFirebaseSession = async () => {
-    if (auth.currentUser) return auth.currentUser;
-    const cred = await signInAnonymously(auth);
-    return cred.user;
-  };
+  useEffect(() => {
+    const unsub = onAuthStateChanged(auth, (nextUser) => {
+      setFirebaseUser(nextUser);
+      setFirebaseEmailVerified(Boolean(nextUser?.emailVerified));
+      setAuthStatusFeedback('');
+    });
+    return () => unsub();
+  }, []);
+
+  useEffect(() => {
+    const syncVerificationOnFocus = async () => {
+      const current = auth.currentUser;
+      if (!current) return;
+      await current.reload().catch(() => {});
+      setFirebaseUser(auth.currentUser);
+      setFirebaseEmailVerified(Boolean(auth.currentUser?.emailVerified));
+    };
+    window.addEventListener('focus', syncVerificationOnFocus);
+    return () => window.removeEventListener('focus', syncVerificationOnFocus);
+  }, []);
+
+  const canSaveToFirestore = Boolean(firebaseUser && firebaseEmailVerified);
 
   useEffect(() => {
     let active = true;
@@ -269,68 +268,26 @@ export function AdminPage({
       try {
         let firestorePin =
           typeof config.adminPin === 'string' ? config.adminPin.trim() : '';
-        if (!firestorePin) {
+        if (!firestorePin && auth.currentUser) {
           try {
-            if (!auth.currentUser) {
-              await signInAnonymously(auth).catch(() => null);
-            }
-            if (auth.currentUser) {
-              const res = await readAdminPinFromFirestore();
-              firestorePin = res.adminPin;
-            }
+            const res = await readAdminPinFromFirestore();
+            firestorePin = res.adminPin;
           } catch {
-            // Fallback handled below
+            // Firestore read requires signed-in session
           }
         }
-        if (firestorePin) {
-          if (active) {
-            setIsConfigured(true);
-            setIsEnvManaged(false);
-          }
-          return;
-        }
-
-        if (getLegacyLocalStorageAdminPin()) {
-          if (active) {
-            setIsConfigured(true);
-            setIsEnvManaged(false);
-          }
-          return;
-        }
-
-        try {
-          const res = await fetch('/api/admin/status');
-          if (res.ok) {
-            const contentType = res.headers.get('content-type') || '';
-            if (contentType.includes('application/json')) {
-              const data = (await res.json()) as {
-                configured?: boolean;
-                envManaged?: boolean;
-              };
-              if (active) {
-                setIsConfigured(Boolean(data.configured));
-                setIsEnvManaged(false);
-              }
-              return;
-            }
-          }
-        } catch {
-          // Ignore server status errors on static/multi-domain hosting
-        }
-
         if (active) {
-          setIsConfigured(false);
-          setIsEnvManaged(false);
+          setIsConfigured(Boolean(firestorePin));
         }
       } finally {
         if (active) setStatusLoading(false);
       }
     };
-    loadStatus();
+    void loadStatus();
     return () => {
       active = false;
     };
-  }, [adminToken, config.adminPin]);
+  }, [adminToken, config.adminPin, firebaseUser?.uid]);
 
   useEffect(() => {
     if (!toast) return;
@@ -345,10 +302,143 @@ export function AdminPage({
     setToast({ type, message });
   };
 
+  const handleRefreshFirebaseAuth = async () => {
+    const cur = auth.currentUser;
+    if (!cur) {
+      setFirebaseUser(null);
+      setFirebaseEmailVerified(false);
+      setAuthStatusFeedback(
+        'Belum login Firebase. Login dulu dengan Google / Email terverifikasi.'
+      );
+      return;
+    }
+    setAuthStatusBusy(true);
+    setAuthStatusFeedback('');
+    try {
+      await cur.reload();
+      await cur.getIdToken(true);
+      const refreshed = auth.currentUser || cur;
+      const verified = Boolean(refreshed.emailVerified);
+      setFirebaseUser(refreshed);
+      setFirebaseEmailVerified(verified);
+      setAuthStatusFeedback(
+        verified
+          ? 'Email terverifikasi. Status Simpan: Siap.'
+          : 'Email belum terverifikasi. Klik link verifikasi di email Anda lalu tekan Cek Status lagi.'
+      );
+    } catch (err) {
+      setAuthStatusFeedback(
+        err instanceof Error ? err.message : 'Gagal menyegarkan status login Firebase.'
+      );
+    } finally {
+      setAuthStatusBusy(false);
+    }
+  };
+
+  const handleResendAdminVerification = async () => {
+    const cur = auth.currentUser;
+    if (!cur) return;
+    setAuthStatusBusy(true);
+    setAuthStatusFeedback('');
+    try {
+      await cur.reload().catch(() => {});
+      if (cur.emailVerified) {
+        await cur.getIdToken(true).catch(() => {});
+        setFirebaseUser(auth.currentUser);
+        setFirebaseEmailVerified(true);
+        setAuthStatusFeedback('Email sudah terverifikasi!');
+        return;
+      }
+      await sendEmailVerification(cur);
+      setAuthStatusFeedback(
+        'Email verifikasi dikirim. Cek email untuk verifikasi, setelah verifikasi baru bisa Simpan.'
+      );
+    } catch (err) {
+      setAuthStatusFeedback(
+        err instanceof Error ? err.message : 'Gagal mengirim email verifikasi.'
+      );
+    } finally {
+      setAuthStatusBusy(false);
+    }
+  };
+
+  const renderFirebaseAuthStatusBar = () => {
+    const emailLabel = firebaseUser?.email || '-';
+    const uidLabel = firebaseUser?.uid || '-';
+    const verifiedLabel = firebaseEmailVerified ? 'Ya' : 'Belum';
+    const saveStatusLabel = canSaveToFirestore ? 'Siap' : 'Belum Login';
+
+    return (
+      <div
+        className={`rounded-2xl border-2 px-4 py-3 text-xs space-y-2 ${
+          canSaveToFirestore
+            ? 'bg-emerald-50 border-emerald-300 text-emerald-950'
+            : 'bg-amber-50 border-amber-300 text-amber-950'
+        }`}
+      >
+        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-2.5">
+          <p className="font-mono font-bold leading-relaxed break-all">
+            Login Firebase: {emailLabel} | UID: {uidLabel} | Email Verified:{' '}
+            {verifiedLabel} | Status Simpan: {saveStatusLabel}
+          </p>
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            {!firebaseUser && onSignInAdminGoogle && (
+              <button
+                type="button"
+                disabled={authStatusBusy}
+                onClick={() => void onSignInAdminGoogle()}
+                className="min-h-[36px] px-3 py-1.5 rounded-xl bg-teal-700 hover:bg-teal-800 text-white text-xs font-extrabold whitespace-nowrap"
+              >
+                Login Google Admin
+              </button>
+            )}
+            {firebaseUser && !firebaseEmailVerified && (
+              <button
+                type="button"
+                disabled={authStatusBusy}
+                onClick={() => void handleResendAdminVerification()}
+                className="min-h-[36px] px-3 py-1.5 rounded-xl bg-amber-200 hover:bg-amber-300 text-amber-950 text-xs font-extrabold whitespace-nowrap"
+              >
+                Kirim Ulang Verifikasi
+              </button>
+            )}
+            <button
+              type="button"
+              disabled={authStatusBusy}
+              onClick={() => void handleRefreshFirebaseAuth()}
+              className="min-h-[36px] px-3 py-1.5 rounded-xl bg-white hover:bg-slate-100 text-slate-800 border border-slate-300 text-xs font-bold inline-flex items-center gap-1.5 whitespace-nowrap"
+            >
+              <RefreshCw
+                className={`w-3.5 h-3.5 ${authStatusBusy ? 'animate-spin' : ''}`}
+              />
+              <span>Cek Status</span>
+            </button>
+          </div>
+        </div>
+        {!canSaveToFirestore && (
+          <p className="font-bold text-rose-800">
+            Login Firebase dulu dengan Google / Email yang sudah terverifikasi. PIN Admin saja tidak cukup untuk Simpan.
+          </p>
+        )}
+        {authStatusFeedback && (
+          <p className="font-semibold text-slate-800">{authStatusFeedback}</p>
+        )}
+      </div>
+    );
+  };
+
   const handleClaimPin = async (e: FormEvent) => {
     e.preventDefault();
     if (authBusy) return;
     setAuthError('');
+    const activeUser = auth.currentUser;
+    if (!activeUser) {
+      setAuthError(
+        'Login Firebase dulu dengan Google / Email yang sudah terverifikasi. PIN Admin saja tidak cukup untuk Simpan.'
+      );
+      return;
+    }
+
     const cleanPin = pinInput.trim();
     if (cleanPin.length < 4) {
       setAuthError('PIN Admin minimal 4 karakter.');
@@ -365,10 +455,15 @@ export function AdminPage({
 
     setAuthBusy(true);
     try {
-      const activeUser = await ensureAdminFirebaseSession().catch(() => null);
-      if (!activeUser) {
+      await activeUser.reload().catch(() => {});
+      await activeUser.getIdToken(true).catch(() => {});
+      const verified = Boolean(activeUser.emailVerified);
+      setFirebaseUser(auth.currentUser || activeUser);
+      setFirebaseEmailVerified(verified);
+
+      if (!verified) {
         setAuthError(
-          'Gagal menghubungkan sesi Firebase untuk menyimpan PIN Admin ke Firestore.'
+          `Email belum terverifikasi (UID: ${activeUser.uid}, emailVerified: false). Cek email untuk verifikasi, setelah verifikasi baru bisa Simpan.`
         );
         return;
       }
@@ -389,7 +484,6 @@ export function AdminPage({
         saveAdminPinToFirestore(activeUser, cleanPin),
         FIRESTORE_SAVE_TIMEOUT_MS
       );
-      setLegacyLocalStorageAdminPin(cleanPin);
       setDraft((prev) => ({ ...prev, adminPin: cleanPin }));
       setPinInput('');
       setConfirmClaimPin('');
@@ -398,7 +492,7 @@ export function AdminPage({
     } catch (err) {
       const parsed = formatFirestoreSaveError(err);
       setAuthError(
-        parsed.userMessage || 'Gagal menyimpan PIN Admin ke Firestore.'
+        `${parsed.rawMessage || parsed.userMessage || 'Gagal menyimpan PIN Admin ke Firestore.'} (UID: ${activeUser.uid}, emailVerified: ${String(Boolean(activeUser.emailVerified))})`
       );
     } finally {
       setAuthBusy(false);
@@ -409,6 +503,15 @@ export function AdminPage({
     e.preventDefault();
     if (authBusy) return;
     setAuthError('');
+
+    const activeUser = auth.currentUser;
+    if (!activeUser) {
+      setAuthError(
+        'Belum login Firebase. Login Google / Email yang sudah terverifikasi terlebih dahulu sebelum membuka Admin.'
+      );
+      return;
+    }
+
     const cleanInput = pinInput.trim();
     if (!cleanInput) {
       setAuthError('Masukkan PIN Admin terlebih dahulu.');
@@ -417,32 +520,27 @@ export function AdminPage({
 
     setAuthBusy(true);
     try {
-      await ensureAdminFirebaseSession().catch(() => null);
+      await activeUser.reload().catch(() => {});
+      setFirebaseUser(auth.currentUser || activeUser);
+      setFirebaseEmailVerified(Boolean(activeUser.emailVerified));
 
       let firestorePin =
         typeof config.adminPin === 'string' ? config.adminPin.trim() : '';
-      if (auth.currentUser) {
-        try {
-          const fresh = await withFirestoreTimeout(
-            readAdminPinFromFirestore(),
-            FIRESTORE_SAVE_TIMEOUT_MS
-          );
-          firestorePin = fresh.adminPin;
-        } catch (err) {
-          if (!firestorePin) {
-            const localFallback = getLegacyLocalStorageAdminPin();
-            if (localFallback && cleanInput === localFallback) {
-              setPinInput('');
-              onUnlock(`firestore-admin-${Date.now()}`);
-              return;
-            }
-            const parsed = formatFirestoreSaveError(err);
-            setAuthError(
+      try {
+        const fresh = await withFirestoreTimeout(
+          readAdminPinFromFirestore(),
+          FIRESTORE_SAVE_TIMEOUT_MS
+        );
+        firestorePin = fresh.adminPin;
+      } catch (err) {
+        if (!firestorePin) {
+          const parsed = formatFirestoreSaveError(err);
+          setAuthError(
+            parsed.rawMessage ||
               parsed.userMessage ||
-                'Gagal membaca PIN Admin dari Firestore. Periksa koneksi internet Anda.'
-            );
-            return;
-          }
+              'Gagal membaca PIN Admin dari Firestore. Periksa koneksi internet dan sesi login Firebase Anda.'
+          );
+          return;
         }
       }
 
@@ -456,61 +554,10 @@ export function AdminPage({
         return;
       }
 
-      const localFallbackPin = getLegacyLocalStorageAdminPin();
-      if (localFallbackPin) {
-        if (cleanInput === localFallbackPin) {
-          setPinInput('');
-          onUnlock(`firestore-admin-${Date.now()}`);
-        } else {
-          setAuthError('PIN Admin salah. Anda tidak memiliki akses.');
-        }
-        return;
-      }
-
-      const controller = new AbortController();
-      const timer = window.setTimeout(
-        () => controller.abort(),
-        FIRESTORE_SAVE_TIMEOUT_MS
+      setIsConfigured(false);
+      setAuthError(
+        'PIN Admin di Firestore masih kosong. Silakan buat PIN Admin pertama kali (wajib login Google / Email terverifikasi).'
       );
-      try {
-        const res = await fetch('/api/admin/verify-pin', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ pin: cleanInput }),
-          signal: controller.signal,
-        });
-        const contentType = res.headers.get('content-type') || '';
-        if (contentType.includes('application/json')) {
-          const data = (await res.json().catch(() => ({}))) as {
-            token?: string;
-            error?: string;
-          };
-          if (res.ok && data.token) {
-            setPinInput('');
-            onUnlock(data.token);
-            return;
-          }
-          if (res.status === 401 || res.status === 429) {
-            setAuthError(data.error || 'PIN Admin salah.');
-            return;
-          }
-        }
-      } catch {
-        // Legacy Express server unavailable on static/multi-domain hosting
-      } finally {
-        window.clearTimeout(timer);
-      }
-
-      if (auth.currentUser) {
-        setIsConfigured(false);
-        setAuthError(
-          'PIN Admin di Firestore masih kosong. Silakan buat PIN Admin pertama kali.'
-        );
-      } else {
-        setAuthError(
-          'Gagal menghubungkan sesi Firebase untuk membaca PIN Admin dari Firestore.'
-        );
-      }
     } finally {
       setAuthBusy(false);
     }
@@ -593,6 +640,15 @@ export function AdminPage({
     setSaveMessage('');
     setSaveError('');
 
+    const activeUser = auth.currentUser;
+    if (!activeUser) {
+      const msg =
+        'Login Firebase dulu dengan Google / Email yang sudah terverifikasi. PIN Admin saja tidak cukup untuk Simpan. (UID: -, emailVerified: false)';
+      setSaveError(msg);
+      showToast('error', msg);
+      return;
+    }
+
     const cleanedLandmarks = (draft.landmarks || [])
       .map((loc) => ({
         ...loc,
@@ -607,28 +663,40 @@ export function AdminPage({
     };
 
     setIsSaving(true);
-    setSaveError('');
-    setSaveMessage('Menyimpan ke Firestore...');
+    setSaveMessage('Memeriksa sesi Firebase & menyimpan ke Firestore...');
     try {
-      await ensureAdminFirebaseSession();
+      await activeUser.reload().catch(() => {});
+      await activeUser.getIdToken(true).catch(() => {});
+      const isVerified = Boolean(activeUser.emailVerified);
+      setFirebaseUser(auth.currentUser || activeUser);
+      setFirebaseEmailVerified(isVerified);
+
+      if (!isVerified) {
+        const msg = `Gagal Simpan: Email belum terverifikasi (UID: ${activeUser.uid}, emailVerified: false). Cek email untuk verifikasi, setelah verifikasi baru bisa Simpan.`;
+        setSaveMessage('');
+        setSaveError(msg);
+        showToast('error', msg);
+        return;
+      }
+
       const ok = await withFirestoreTimeout(
         Promise.resolve(onSaveConfig(nextDraft)),
         FIRESTORE_SAVE_TIMEOUT_MS
       );
       if (ok === false) {
-        const msg =
-          'Gagal Simpan ke Firestore: sesi Admin tidak aktif. Buka ulang PIN Admin dan coba lagi.';
+        const msg = `Gagal Simpan ke Firestore: sesi Admin tidak aktif (UID: ${activeUser.uid}, emailVerified: ${String(isVerified)}).`;
         setSaveMessage('');
         setSaveError(msg);
         showToast('error', msg);
         return;
       }
       setDraft(nextDraft);
-      setSaveMessage('Berhasil Disimpan ke Firestore');
-      showToast('success', 'Berhasil Disimpan ke Firestore');
+      setSaveMessage('Berhasil Simpan');
+      showToast('success', 'Berhasil Simpan');
     } catch (err) {
       const parsed = formatFirestoreSaveError(err);
-      const msg = `Gagal Simpan ke Firestore: ${parsed.errorCode} - ${parsed.rawMessage || parsed.userMessage}`;
+      const cur = auth.currentUser;
+      const msg = `Gagal Simpan ke Firestore: ${parsed.errorCode} - ${parsed.rawMessage || parsed.userMessage} (UID: ${cur?.uid || '-'}, emailVerified: ${String(Boolean(cur?.emailVerified))})`;
       setSaveMessage('');
       setSaveError(msg);
       showToast('error', msg);
@@ -642,6 +710,15 @@ export function AdminPage({
     if (!adminToken || pinChangeBusy) return;
     setPinChangeErr('');
     setPinChangeMsg('');
+
+    const activeUser = auth.currentUser;
+    if (!activeUser) {
+      const msg =
+        'Login Firebase dulu dengan Google / Email yang sudah terverifikasi. PIN Admin saja tidak cukup untuk Simpan.';
+      setPinChangeErr(msg);
+      showToast('error', msg);
+      return;
+    }
 
     const cleanCurrentPin = currentPin.trim();
     const cleanNewPin = newPin.trim();
@@ -666,10 +743,14 @@ export function AdminPage({
 
     setPinChangeBusy(true);
     try {
-      const activeUser = await ensureAdminFirebaseSession().catch(() => null);
-      if (!activeUser) {
-        const msg =
-          'Gagal menghubungkan sesi Firebase untuk menyimpan PIN Admin ke Firestore.';
+      await activeUser.reload().catch(() => {});
+      await activeUser.getIdToken(true).catch(() => {});
+      const isVerified = Boolean(activeUser.emailVerified);
+      setFirebaseUser(auth.currentUser || activeUser);
+      setFirebaseEmailVerified(isVerified);
+
+      if (!isVerified) {
+        const msg = `Gagal Simpan PIN: Email belum terverifikasi (UID: ${activeUser.uid}, emailVerified: false).`;
         setPinChangeErr(msg);
         showToast('error', msg);
         return;
@@ -680,60 +761,19 @@ export function AdminPage({
         FIRESTORE_SAVE_TIMEOUT_MS
       );
       const existingFirestorePin = firestoreState.adminPin;
-      const localFallbackPin = getLegacyLocalStorageAdminPin();
 
-      if (existingFirestorePin) {
-        if (cleanCurrentPin !== existingFirestorePin) {
-          const msg = 'PIN lama tidak sesuai.';
-          setPinChangeErr(msg);
-          showToast('error', msg);
-          return;
-        }
-      } else if (localFallbackPin) {
-        if (cleanCurrentPin !== localFallbackPin) {
-          const msg = 'PIN lama tidak sesuai.';
-          setPinChangeErr(msg);
-          showToast('error', msg);
-          return;
-        }
-      } else if (!adminToken.startsWith('firestore-')) {
-        try {
-          const verifyRes = await fetch('/api/admin/verify-pin', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ pin: cleanCurrentPin }),
-          });
-          if (verifyRes.status === 401 || verifyRes.status === 429) {
-            const msg = 'PIN lama tidak sesuai.';
-            setPinChangeErr(msg);
-            showToast('error', msg);
-            return;
-          }
-        } catch {
-          // Ignore legacy endpoint check if unavailable
-        }
+      if (existingFirestorePin && cleanCurrentPin !== existingFirestorePin) {
+        const msg = 'PIN lama tidak sesuai.';
+        setPinChangeErr(msg);
+        showToast('error', msg);
+        return;
       }
 
       await withFirestoreTimeout(
         saveAdminPinToFirestore(activeUser, cleanNewPin),
         FIRESTORE_SAVE_TIMEOUT_MS
       );
-      setLegacyLocalStorageAdminPin(cleanNewPin);
       setDraft((prev) => ({ ...prev, adminPin: cleanNewPin }));
-
-      if (!adminToken.startsWith('firestore-')) {
-        fetch('/api/admin/change-pin', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${adminToken}`,
-          },
-          body: JSON.stringify({
-            currentPin: cleanCurrentPin,
-            newPin: cleanNewPin,
-          }),
-        }).catch(() => {});
-      }
 
       setCurrentPin('');
       setNewPin('');
@@ -744,9 +784,8 @@ export function AdminPage({
       showToast('success', 'PIN Admin berhasil disimpan ke Firestore');
     } catch (err) {
       const parsed = formatFirestoreSaveError(err);
-      const msg =
-        parsed.userMessage ||
-        'Gagal menyimpan PIN Admin ke Firestore. Cek koneksi internet Anda.';
+      const cur = auth.currentUser;
+      const msg = `${parsed.rawMessage || parsed.userMessage || 'Gagal menyimpan PIN Admin ke Firestore.'} (UID: ${cur?.uid || '-'}, emailVerified: ${String(Boolean(cur?.emailVerified))})`;
       setPinChangeErr(msg);
       showToast('error', msg);
     } finally {
@@ -754,13 +793,7 @@ export function AdminPage({
     }
   };
 
-  const handleLockMenu = async () => {
-    if (adminToken && !adminToken.startsWith('firestore-')) {
-      await fetch('/api/admin/logout', {
-        method: 'POST',
-        headers: { Authorization: `Bearer ${adminToken}` },
-      }).catch(() => {});
-    }
+  const handleLockMenu = () => {
     onLock();
   };
 
@@ -900,8 +933,10 @@ export function AdminPage({
 
   if (!adminToken) {
     return (
-      <div className="max-w-md mx-auto py-4 sm:py-8">
-        <div className="bg-white border border-slate-200 rounded-2xl p-6 sm:p-7 shadow-xs space-y-5">
+      <div className="max-w-2xl mx-auto py-4 sm:py-8 space-y-4">
+        {renderFirebaseAuthStatusBar()}
+
+        <div className="max-w-md mx-auto bg-white border border-slate-200 rounded-2xl p-6 sm:p-7 shadow-xs space-y-5">
           <div className="flex flex-col items-center text-center space-y-3">
             <div className="w-14 h-14 rounded-2xl bg-teal-50 text-teal-800 border border-teal-200 flex items-center justify-center">
               <Lock className="w-7 h-7" />
@@ -916,8 +951,8 @@ export function AdminPage({
               </h1>
               <p className="text-xs sm:text-sm text-slate-600 mt-1.5 leading-relaxed">
                 {isConfigured
-                  ? 'Hanya pemilik / Admin resmi yang dapat mengubah Nama, Alamat, Harga, Logo, Rekening, dan pengaturan aplikasi. Customer dan Driver tidak memiliki akses edit.'
-                  : 'Atur PIN Admin rahasia untuk mengunci menu pengaturan agar orang lain yang membuka tautan aplikasi tidak dapat mengubah data apapun.'}
+                  ? 'Login Firebase dulu dengan Google / Email yang sudah terverifikasi, lalu masukkan PIN Admin resmi.'
+                  : 'Login Firebase dengan Google / Email terverifikasi, lalu atur PIN Admin rahasia di Firestore.'}
               </p>
             </div>
           </div>
@@ -982,16 +1017,18 @@ export function AdminPage({
 
               <button
                 type="submit"
-                disabled={authBusy}
-                className="w-full min-h-[48px] px-5 py-3 rounded-xl bg-teal-700 hover:bg-teal-800 text-white font-bold text-sm flex items-center justify-center gap-2 transition-colors shadow-xs"
+                disabled={authBusy || !firebaseUser}
+                className="w-full min-h-[48px] px-5 py-3 rounded-xl bg-teal-700 hover:bg-teal-800 disabled:opacity-60 disabled:cursor-not-allowed text-white font-bold text-sm flex items-center justify-center gap-2 transition-colors shadow-xs"
               >
                 <ShieldCheck className="w-4 h-4" />
                 <span>
                   {authBusy
                     ? 'Memverifikasi...'
-                    : isConfigured
-                      ? 'Buka Menu Admin'
-                      : 'Simpan & Kunci dengan PIN'}
+                    : !firebaseUser
+                      ? 'Login Firebase Dulu Sebelum Buka Admin'
+                      : isConfigured
+                        ? 'Buka Menu Admin'
+                        : 'Simpan & Kunci dengan PIN'}
                 </span>
               </button>
             </form>
@@ -1003,6 +1040,8 @@ export function AdminPage({
 
   return (
     <div className="space-y-6">
+      {renderFirebaseAuthStatusBar()}
+
       {toast && (
         <div
           role={toast.type === 'error' ? 'alert' : 'status'}
@@ -2636,23 +2675,23 @@ export function AdminPage({
         </div>
       ) : (
         <>
-          {!isCloudAdmin && (
+          {!canSaveToFirestore && (
             <div className="bg-amber-50 border-2 border-amber-300 rounded-2xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
               <div className="space-y-1">
                 <p className="text-xs sm:text-sm font-extrabold text-amber-950">
-                  Hubungkan Google Admin untuk Menyimpan ke Firestore
+                  Login Firebase Terverifikasi Diperlukan untuk Menyimpan
                 </p>
-                <p className="text-xs text-amber-900">
-                  Login dengan akun Google Admin utama (<span className="font-mono font-bold">ferrypadly764@gmail.com</span>) agar perubahan tarif, rekening, dan alamat langsung tersimpan ke Firebase Firestore project rational-net-4pjks.
+                <p className="text-xs text-amber-900 font-bold">
+                  Login Firebase dulu dengan Google / Email yang sudah terverifikasi. PIN Admin saja tidak cukup untuk Simpan.
                 </p>
               </div>
-              {onSignInAdminGoogle && (
+              {!firebaseUser && onSignInAdminGoogle && (
                 <button
                   type="button"
                   onClick={() => void onSignInAdminGoogle()}
                   className="min-h-[42px] px-4 py-2 rounded-xl bg-teal-700 hover:bg-teal-800 text-white text-xs font-extrabold whitespace-nowrap shrink-0"
                 >
-                  Hubungkan Google Admin
+                  Login Google Admin
                 </button>
               )}
             </div>
@@ -3141,17 +3180,44 @@ export function AdminPage({
           </div>
         )}
 
+        {!canSaveToFirestore && (
+          <div className="bg-rose-50 border border-rose-300 text-rose-900 rounded-xl p-3.5 text-xs sm:text-sm font-extrabold flex items-center gap-2">
+            <AlertCircle className="w-5 h-5 text-rose-700 shrink-0" />
+            <span>
+              Login Firebase dulu dengan Google / Email yang sudah terverifikasi. PIN Admin saja tidak cukup untuk Simpan.
+            </span>
+          </div>
+        )}
+
         <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3">
           <button
             type="button"
-            disabled={isSaving}
+            disabled={isSaving || !canSaveToFirestore}
             onClick={async () => {
               if (isSaving) return;
+              const activeUser = auth.currentUser;
+              if (!activeUser) {
+                const msg =
+                  'Login Firebase dulu dengan Google / Email yang sudah terverifikasi. PIN Admin saja tidak cukup untuk Simpan.';
+                setSaveError(msg);
+                showToast('error', msg);
+                return;
+              }
               setSaveError('');
               setSaveMessage('');
               setIsSaving(true);
               try {
-                await ensureAdminFirebaseSession();
+                await activeUser.reload().catch(() => {});
+                await activeUser.getIdToken(true).catch(() => {});
+                const verified = Boolean(activeUser.emailVerified);
+                setFirebaseUser(auth.currentUser || activeUser);
+                setFirebaseEmailVerified(verified);
+                if (!verified) {
+                  const msg = `Gagal Reset: Email belum terverifikasi (UID: ${activeUser.uid}, emailVerified: false).`;
+                  setSaveError(msg);
+                  showToast('error', msg);
+                  return;
+                }
                 const ok = await withFirestoreTimeout(
                   Promise.resolve(onResetConfig()),
                   FIRESTORE_SAVE_TIMEOUT_MS
@@ -3164,19 +3230,19 @@ export function AdminPage({
                   return;
                 }
                 setDraft(DEFAULT_APP_CONFIG);
-                setSaveMessage(
-                  'Pengaturan Firebase Firestore dikembalikan ke konfigurasi bawaan MUBA.JEK.'
-                );
-                showToast('success', 'Berhasil disimpan');
+                setSaveMessage('Berhasil Simpan');
+                showToast('success', 'Berhasil Simpan');
               } catch (err) {
                 const parsed = formatFirestoreSaveError(err);
-                setSaveError(parsed.userMessage);
-                showToast('error', parsed.userMessage);
+                const cur = auth.currentUser;
+                const msg = `${parsed.rawMessage || parsed.userMessage} (UID: ${cur?.uid || '-'}, emailVerified: ${String(Boolean(cur?.emailVerified))})`;
+                setSaveError(msg);
+                showToast('error', msg);
               } finally {
                 setIsSaving(false);
               }
             }}
-            className="min-h-[46px] px-4 py-2.5 rounded-xl bg-white hover:bg-slate-100 disabled:opacity-60 disabled:cursor-not-allowed text-slate-700 border border-slate-200 text-xs font-bold inline-flex items-center justify-center gap-2"
+            className="min-h-[46px] px-4 py-2.5 rounded-xl bg-white hover:bg-slate-100 disabled:opacity-50 disabled:cursor-not-allowed text-slate-700 border border-slate-200 text-xs font-bold inline-flex items-center justify-center gap-2"
           >
             <RotateCcw className="w-4 h-4" />
             <span>Reset ke Bawaan</span>
@@ -3184,8 +3250,8 @@ export function AdminPage({
 
           <button
             type="submit"
-            disabled={isSaving}
-            className="min-h-[48px] px-6 py-3 rounded-xl bg-teal-700 hover:bg-teal-800 disabled:opacity-60 disabled:cursor-not-allowed text-white font-bold text-sm inline-flex items-center justify-center gap-2 shadow-sm"
+            disabled={isSaving || !canSaveToFirestore}
+            className="min-h-[48px] px-6 py-3 rounded-xl bg-teal-700 hover:bg-teal-800 disabled:opacity-50 disabled:cursor-not-allowed text-white font-bold text-sm inline-flex items-center justify-center gap-2 shadow-sm"
           >
             {isSaving ? (
               <Loader2 className="w-4 h-4 animate-spin" />
@@ -3193,7 +3259,11 @@ export function AdminPage({
               <Save className="w-4 h-4" />
             )}
             <span>
-              {isSaving ? 'Menyimpan...' : 'Simpan ke Firebase Firestore'}
+              {isSaving
+                ? 'Menyimpan...'
+                : !canSaveToFirestore
+                  ? 'Login Firebase Verified Dulu untuk Simpan'
+                  : 'Simpan ke Firebase Firestore'}
             </span>
           </button>
         </div>
@@ -3206,87 +3276,81 @@ export function AdminPage({
             Ubah Password PIN Admin
           </h2>
           <p className="text-xs text-slate-500 mt-0.5">
-            Hanya Anda yang mengetahui PIN saat ini yang dapat mengganti PIN baru.
+            Hanya Anda yang mengetahui PIN saat ini dan login Firebase terverifikasi yang dapat mengganti PIN baru.
           </p>
         </div>
 
-        {isEnvManaged ? (
-          <p className="text-xs text-slate-600 bg-slate-50 border border-slate-200 rounded-xl p-4">
-            PIN Admin dikelola melalui variabel rahasia server <code className="font-mono font-semibold">ADMIN_PIN</code> di panel Secrets AI Studio. Ubah nilai <code className="font-mono font-semibold">ADMIN_PIN</code> di panel Secrets kapan saja untuk mengganti PIN.
-          </p>
-        ) : (
-          <form
-            onSubmit={handleChangePin}
-            className="grid grid-cols-1 sm:grid-cols-3 gap-3 items-end"
-          >
-            <div>
-              <label className="block text-xs font-semibold text-slate-700 mb-1">
-                PIN Lama
-              </label>
-              <input
-                type="password"
-                inputMode="numeric"
-                autoComplete="off"
-                value={currentPin}
-                onChange={(e) => setCurrentPin(e.target.value)}
-                placeholder="••••••••"
-                className="w-full min-h-[44px] px-3.5 py-2 bg-slate-50 border border-slate-200 rounded-xl text-sm font-mono"
-              />
-            </div>
+        <form
+          onSubmit={handleChangePin}
+          className="grid grid-cols-1 sm:grid-cols-3 gap-3 items-end"
+        >
+          <div>
+            <label className="block text-xs font-semibold text-slate-700 mb-1">
+              PIN Lama
+            </label>
+            <input
+              type="password"
+              inputMode="numeric"
+              autoComplete="off"
+              value={currentPin}
+              onChange={(e) => setCurrentPin(e.target.value)}
+              placeholder="••••••••"
+              className="w-full min-h-[44px] px-3.5 py-2 bg-slate-50 border border-slate-200 rounded-xl text-sm font-mono"
+            />
+          </div>
 
-            <div>
-              <label className="block text-xs font-semibold text-slate-700 mb-1">
-                PIN Baru
-              </label>
-              <input
-                type="password"
-                inputMode="numeric"
-                autoComplete="off"
-                value={newPin}
-                onChange={(e) => setNewPin(e.target.value)}
-                placeholder="••••••••"
-                className="w-full min-h-[44px] px-3.5 py-2 bg-slate-50 border border-slate-200 rounded-xl text-sm font-mono"
-              />
-            </div>
+          <div>
+            <label className="block text-xs font-semibold text-slate-700 mb-1">
+              PIN Baru
+            </label>
+            <input
+              type="password"
+              inputMode="numeric"
+              autoComplete="off"
+              value={newPin}
+              onChange={(e) => setNewPin(e.target.value)}
+              placeholder="••••••••"
+              className="w-full min-h-[44px] px-3.5 py-2 bg-slate-50 border border-slate-200 rounded-xl text-sm font-mono"
+            />
+          </div>
 
-            <div>
-              <label className="block text-xs font-semibold text-slate-700 mb-1">
-                Konfirmasi PIN Baru
-              </label>
-              <input
-                type="password"
-                inputMode="numeric"
-                autoComplete="off"
-                value={confirmNewPin}
-                onChange={(e) => setConfirmNewPin(e.target.value)}
-                placeholder="••••••••"
-                className="w-full min-h-[44px] px-3.5 py-2 bg-slate-50 border border-slate-200 rounded-xl text-sm font-mono"
-              />
-            </div>
+          <div>
+            <label className="block text-xs font-semibold text-slate-700 mb-1">
+              Konfirmasi PIN Baru
+            </label>
+            <input
+              type="password"
+              inputMode="numeric"
+              autoComplete="off"
+              value={confirmNewPin}
+              onChange={(e) => setConfirmNewPin(e.target.value)}
+              placeholder="••••••••"
+              className="w-full min-h-[44px] px-3.5 py-2 bg-slate-50 border border-slate-200 rounded-xl text-sm font-mono"
+            />
+          </div>
 
-            <div className="sm:col-span-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-1">
-              <div className="text-xs">
-                {pinChangeErr && (
-                  <span className="text-rose-700 font-semibold">
-                    {pinChangeErr}
-                  </span>
-                )}
-                {pinChangeMsg && (
-                  <span className="text-emerald-700 font-semibold">
-                    {pinChangeMsg}
-                  </span>
-                )}
-              </div>
-              <button
-                type="submit"
-                disabled={pinChangeBusy}
-                className="min-h-[44px] px-5 py-2.5 rounded-xl bg-slate-900 hover:bg-slate-800 disabled:opacity-60 disabled:cursor-not-allowed text-white text-xs font-bold whitespace-nowrap"
-              >
-                {pinChangeBusy ? 'Menyimpan...' : 'Perbarui PIN Admin'}
-              </button>
+          <div className="sm:col-span-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-1">
+            <div className="text-xs">
+              {pinChangeErr && (
+                <span className="text-rose-700 font-semibold">
+                  {pinChangeErr}
+                </span>
+              )}
+              {pinChangeMsg && (
+                <span className="text-emerald-700 font-semibold">
+                  {pinChangeMsg}
+                </span>
+              )}
             </div>
-          </form>
-        )}
+            <button
+              type="submit"
+              disabled={pinChangeBusy || !canSaveToFirestore}
+              className="min-h-[44px] px-5 py-2.5 rounded-xl bg-slate-900 hover:bg-slate-800 disabled:opacity-50 disabled:cursor-not-allowed text-white text-xs font-bold whitespace-nowrap"
+            >
+              {pinChangeBusy ? 'Menyimpan...' : 'Perbarui PIN Admin'}
+            </button>
+          </div>
+        </form>
       </section>
         </>
       )}

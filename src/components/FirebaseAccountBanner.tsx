@@ -45,6 +45,7 @@ export function FirebaseAccountBanner({
 }: FirebaseAccountBannerProps) {
   const {
     user,
+    emailVerified,
     authReady,
     userRole,
     userProfile,
@@ -54,6 +55,8 @@ export function FirebaseAccountBanner({
     authError,
     signInWithGoogle,
     signOutGoogle,
+    resendVerificationEmail,
+    refreshVerificationStatus,
   } = useFirebase();
 
   const [authModalOpen, setAuthModalOpen] = useState(false);
@@ -63,6 +66,8 @@ export function FirebaseAccountBanner({
   const [profileExpanded, setProfileExpanded] = useState(false);
   const [photoUploading, setPhotoUploading] = useState(false);
   const [photoError, setPhotoError] = useState('');
+  const [verifyBusy, setVerifyBusy] = useState(false);
+  const [verifyMsg, setVerifyMsg] = useState('');
 
   if (!authReady) return null;
 
@@ -189,6 +194,55 @@ export function FirebaseAccountBanner({
                 </button>
               </div>
             </div>
+
+            {!emailVerified && (
+              <div className="bg-amber-50 border border-amber-300 rounded-xl px-3 py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
+                <p className="font-bold text-amber-950">
+                  Cek email untuk verifikasi, setelah verifikasi baru bisa Simpan.
+                  {verifyMsg ? ` (${verifyMsg})` : ''}
+                </p>
+                <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                  <button
+                    type="button"
+                    disabled={verifyBusy}
+                    onClick={async () => {
+                      setVerifyBusy(true);
+                      setVerifyMsg('');
+                      try {
+                        const res = await resendVerificationEmail();
+                        setVerifyMsg(res.message);
+                      } finally {
+                        setVerifyBusy(false);
+                      }
+                    }}
+                    className="min-h-[34px] px-2.5 py-1 rounded-lg bg-amber-200 hover:bg-amber-300 text-amber-950 font-extrabold text-[11px]"
+                  >
+                    Kirim Ulang Verifikasi
+                  </button>
+                  <button
+                    type="button"
+                    disabled={verifyBusy}
+                    onClick={async () => {
+                      setVerifyBusy(true);
+                      setVerifyMsg('');
+                      try {
+                        const status = await refreshVerificationStatus();
+                        setVerifyMsg(
+                          status.emailVerified
+                            ? 'Email sudah terverifikasi!'
+                            : 'Email masih belum terverifikasi.'
+                        );
+                      } finally {
+                        setVerifyBusy(false);
+                      }
+                    }}
+                    className="min-h-[34px] px-2.5 py-1 rounded-lg bg-white hover:bg-slate-100 text-slate-800 border border-amber-300 font-extrabold text-[11px]"
+                  >
+                    Cek Status Verifikasi
+                  </button>
+                </div>
+              </div>
+            )}
 
             {profileExpanded && (
               <div className="pt-3 border-t border-slate-100 space-y-3">
