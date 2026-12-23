@@ -239,6 +239,9 @@ export function subscribeAppSettings(
                 .slice(0, 50),
             }
           : {}),
+        ...(typeof d.adminPin === 'string' && d.adminPin.trim()
+          ? { adminPin: d.adminPin.trim() }
+          : {}),
       });
     },
     (error) => {
@@ -363,6 +366,9 @@ export async function saveAppSettingsToFirestore(
   ) {
     payload.qrisImageUrl = config.qrisImageUrl;
   }
+  if (typeof config.adminPin === 'string' && config.adminPin.trim()) {
+    payload.adminPin = clampStr(config.adminPin, 64);
+  }
 
   try {
     const settingsRef = doc(db, 'appSettings', 'public');
@@ -383,6 +389,88 @@ export async function saveAppSettingsToFirestore(
     ...config,
     landmarks: cleanLandmarks,
   };
+}
+
+export async function readAdminPinFromFirestore(): Promise<{
+  exists: boolean;
+  adminPin: string;
+}> {
+  const path = 'appSettings/public';
+  try {
+    const snap = await getDoc(doc(db, 'appSettings', 'public'));
+    if (!snap.exists()) {
+      return { exists: false, adminPin: '' };
+    }
+    const data = snap.data() as { adminPin?: unknown };
+    const adminPin =
+      typeof data?.adminPin === 'string' ? data.adminPin.trim() : '';
+    return { exists: true, adminPin };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.GET, path);
+  }
+}
+
+export async function saveAdminPinToFirestore(
+  user: User,
+  newPin: string
+): Promise<string> {
+  const path = 'appSettings/public';
+  const uid = sanitizeId(auth.currentUser?.uid || user.uid);
+  const cleanPin = clampStr(newPin, 64);
+  const settingsRef = doc(db, 'appSettings', 'public');
+
+  try {
+    const snap = await getDoc(settingsRef);
+    const requiredKeys = [
+      'appName',
+      'regionLabel',
+      'heroTitle',
+      'heroSubtitle',
+      'adminDanaNumber',
+      'adminBriBankName',
+      'adminBriAccountNumber',
+      'adminName',
+      'adminRole',
+      'baseFare0To3Km',
+      'extraFarePerKm',
+      'foodBaseFare0To3Km',
+      'foodExtraFarePerKm',
+      'deliveryBaseFare0To3Km',
+      'deliveryExtraFarePerKm',
+      'feeTier1Max3Km',
+      'feeTier2Max7Km',
+      'feeTier3Under12Km',
+      'feeTier4Above12Km',
+    ];
+    const existingData = snap.exists()
+      ? (snap.data() as Record<string, unknown>)
+      : null;
+    const hasAllRequired =
+      existingData !== null &&
+      requiredKeys.every((key) => existingData[key] !== undefined);
+
+    if (hasAllRequired) {
+      await setDoc(
+        settingsRef,
+        {
+          adminPin: cleanPin,
+          updatedByUid: uid,
+          updatedAt: serverTimestamp(),
+        },
+        { merge: true }
+      );
+      return cleanPin;
+    }
+
+    await saveAppSettingsToFirestore(user, {
+      ...DEFAULT_APP_CONFIG,
+      ...(existingData ? (existingData as Partial<AppConfig>) : {}),
+      adminPin: cleanPin,
+    });
+    return cleanPin;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
 }
 
 export async function ensureDefaultAppSettingsInFirestore(

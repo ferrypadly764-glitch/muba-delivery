@@ -188,7 +188,7 @@ service cloud.firestore {
           'serviceFee3_5To5_8Km', 'serviceFee5_8To14Km',
           'serviceFee14To17Km', 'serviceFee17To18_6Km',
           'serviceFeeAbove18_6Km',
-          'landmarks', 'foodMenu',
+          'landmarks', 'foodMenu', 'adminPin',
           'updatedByUid', 'updatedAt'
         ])
         && isValidNonEmptyStr(data.appName, 60)
@@ -221,6 +221,7 @@ service cloud.firestore {
         && (!('serviceFeeAbove18_6Km' in data) || (data.serviceFeeAbove18_6Km is number && data.serviceFeeAbove18_6Km >= 0))
         && (!('landmarks' in data) || isValidLandmarkList(data.landmarks))
         && (!('foodMenu' in data) || isValidFoodMenuList(data.foodMenu))
+        && (!('adminPin' in data) || isValidOptionalStr(data.adminPin, 64))
         && isValidId(data.updatedByUid)
         && data.updatedByUid == request.auth.uid
         && data.updatedAt == request.time;

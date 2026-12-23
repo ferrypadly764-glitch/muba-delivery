@@ -345,6 +345,7 @@ export interface AppConfig {
   serviceFeeAbove18_6Km: number;
   landmarks: SekayuLandmark[];
   foodMenu: FoodMenuItem[];
+  adminPin?: string;
 }
 
 export const DEFAULT_LOGO_URL =

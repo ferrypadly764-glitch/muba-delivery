@@ -66,6 +66,7 @@
         "serviceFeeAbove18_6Km": { "type": "number" },
         "landmarks": { "type": "array" },
         "foodMenu": { "type": "array" },
+        "adminPin": { "type": "string", "minLength": 0, "maxLength": 64 },
         "updatedByUid": {
           "type": "string",
           "minLength": 1,

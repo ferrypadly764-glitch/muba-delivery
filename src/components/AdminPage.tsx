@@ -57,12 +57,46 @@ import {
 } from '../types/order';
 import { AdminShareLinksTab } from './AdminShareLinksTab';
 import { isSafeImageSrc } from './MubaJekLogo';
+import { auth } from '../firebase';
+import {
+  readAdminPinFromFirestore,
+  saveAdminPinToFirestore,
+} from '../services/firestoreSync';
 import { uploadToCloudinary } from '../utils/cloudinary';
 import {
   FIRESTORE_SAVE_TIMEOUT_MS,
   formatFirestoreSaveError,
   withFirestoreTimeout,
 } from '../utils/firestoreWriteGuard';
+
+const LEGACY_ADMIN_PIN_KEYS = [
+  'mubajek_admin_pin',
+  'adminPin',
+  'admin_pin',
+  'ADMIN_PIN',
+] as const;
+
+function getLegacyLocalStorageAdminPin(): string {
+  try {
+    for (const key of LEGACY_ADMIN_PIN_KEYS) {
+      const value = localStorage.getItem(key);
+      if (value && value.trim()) {
+        return value.trim();
+      }
+    }
+  } catch {
+    // Ignore storage access errors
+  }
+  return '';
+}
+
+function setLegacyLocalStorageAdminPin(pin: string): void {
+  try {
+    localStorage.setItem('mubajek_admin_pin', pin);
+  } catch {
+    // Ignore storage access errors
+  }
+}
 
 interface AdminPageProps {
   config: AppConfig;
@@ -226,19 +260,58 @@ export function AdminPage({
     const loadStatus = async () => {
       setStatusLoading(true);
       try {
-        const res = await fetch('/api/admin/status');
-        if (res.ok) {
-          const data = (await res.json()) as {
-            configured?: boolean;
-            envManaged?: boolean;
-          };
-          if (active) {
-            setIsConfigured(Boolean(data.configured));
-            setIsEnvManaged(Boolean(data.envManaged));
+        let firestorePin =
+          typeof config.adminPin === 'string' ? config.adminPin.trim() : '';
+        if (!firestorePin && auth.currentUser) {
+          try {
+            const res = await readAdminPinFromFirestore();
+            firestorePin = res.adminPin;
+          } catch {
+            // Fallback handled below
           }
         }
-      } catch {
-        // Default to locked if status check fails
+        if (firestorePin) {
+          if (active) {
+            setIsConfigured(true);
+            setIsEnvManaged(false);
+          }
+          return;
+        }
+
+        if (getLegacyLocalStorageAdminPin()) {
+          if (active) {
+            setIsConfigured(true);
+            setIsEnvManaged(false);
+          }
+          return;
+        }
+
+        try {
+          const res = await fetch('/api/admin/status');
+          if (res.ok) {
+            const contentType = res.headers.get('content-type') || '';
+            if (contentType.includes('application/json')) {
+              const data = (await res.json()) as {
+                configured?: boolean;
+                envManaged?: boolean;
+              };
+              if (active) {
+                setIsConfigured(
+                  Boolean(data.configured) || !auth.currentUser
+                );
+                setIsEnvManaged(false);
+              }
+              return;
+            }
+          }
+        } catch {
+          // Ignore server status errors on static/multi-domain hosting
+        }
+
+        if (active) {
+          setIsConfigured(!auth.currentUser);
+          setIsEnvManaged(false);
+        }
       } finally {
         if (active) setStatusLoading(false);
       }
@@ -247,7 +320,7 @@ export function AdminPage({
     return () => {
       active = false;
     };
-  }, [adminToken]);
+  }, [adminToken, config.adminPin, isCloudAdmin]);
 
   useEffect(() => {
     if (!toast) return;
@@ -266,8 +339,13 @@ export function AdminPage({
     e.preventDefault();
     if (authBusy) return;
     setAuthError('');
-    if (pinInput.trim().length < 4) {
+    const cleanPin = pinInput.trim();
+    if (cleanPin.length < 4) {
       setAuthError('PIN Admin minimal 4 karakter.');
+      return;
+    }
+    if (cleanPin.length > 64) {
+      setAuthError('PIN Admin maksimal 64 karakter.');
       return;
     }
     if (pinInput !== confirmClaimPin) {
@@ -276,38 +354,46 @@ export function AdminPage({
     }
 
     setAuthBusy(true);
-    const controller = new AbortController();
-    const timer = window.setTimeout(
-      () => controller.abort(),
-      FIRESTORE_SAVE_TIMEOUT_MS
-    );
     try {
-      const res = await fetch('/api/admin/claim-pin', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ pin: pinInput }),
-        signal: controller.signal,
-      });
-      const data = (await res.json().catch(() => ({}))) as {
-        token?: string;
-        error?: string;
-      };
-      if (!res.ok || !data.token) {
-        setAuthError(data.error || 'Gagal menyimpan PIN Admin.');
+      if (!auth.currentUser && onSignInAdminGoogle) {
+        await onSignInAdminGoogle().catch(() => null);
+      }
+      const activeUser = auth.currentUser;
+      if (!activeUser) {
+        setAuthError(
+          'Silakan login akun Google terlebih dahulu untuk menyimpan PIN Admin ke Firestore.'
+        );
         return;
       }
+
+      const existing = await withFirestoreTimeout(
+        readAdminPinFromFirestore(),
+        FIRESTORE_SAVE_TIMEOUT_MS
+      );
+      if (existing.adminPin) {
+        setIsConfigured(true);
+        setAuthError(
+          'PIN Admin sudah terdaftar di Firestore. Masukkan PIN Admin untuk masuk.'
+        );
+        return;
+      }
+
+      await withFirestoreTimeout(
+        saveAdminPinToFirestore(activeUser, cleanPin),
+        FIRESTORE_SAVE_TIMEOUT_MS
+      );
+      setLegacyLocalStorageAdminPin(cleanPin);
+      setDraft((prev) => ({ ...prev, adminPin: cleanPin }));
       setPinInput('');
       setConfirmClaimPin('');
       setIsConfigured(true);
-      onUnlock(data.token);
+      onUnlock(`firestore-admin-${Date.now()}`);
     } catch (err) {
-      if (err instanceof Error && err.name === 'AbortError') {
-        setAuthError('Gagal menyimpan, cek internet / koneksi server.');
-      } else {
-        setAuthError('Gagal menghubungi server verifikasi.');
-      }
+      const parsed = formatFirestoreSaveError(err);
+      setAuthError(
+        parsed.userMessage || 'Gagal menyimpan PIN Admin ke Firestore.'
+      );
     } finally {
-      window.clearTimeout(timer);
       setAuthBusy(false);
     }
   };
@@ -316,42 +402,111 @@ export function AdminPage({
     e.preventDefault();
     if (authBusy) return;
     setAuthError('');
-    if (!pinInput.trim()) {
+    const cleanInput = pinInput.trim();
+    if (!cleanInput) {
       setAuthError('Masukkan PIN Admin terlebih dahulu.');
       return;
     }
 
     setAuthBusy(true);
-    const controller = new AbortController();
-    const timer = window.setTimeout(
-      () => controller.abort(),
-      FIRESTORE_SAVE_TIMEOUT_MS
-    );
     try {
-      const res = await fetch('/api/admin/verify-pin', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ pin: pinInput }),
-        signal: controller.signal,
-      });
-      const data = (await res.json().catch(() => ({}))) as {
-        token?: string;
-        error?: string;
-      };
-      if (!res.ok || !data.token) {
-        setAuthError(data.error || 'PIN Admin salah.');
+      if (!auth.currentUser && onSignInAdminGoogle) {
+        await onSignInAdminGoogle().catch(() => null);
+      }
+
+      let firestorePin =
+        typeof config.adminPin === 'string' ? config.adminPin.trim() : '';
+      if (auth.currentUser) {
+        try {
+          const fresh = await withFirestoreTimeout(
+            readAdminPinFromFirestore(),
+            FIRESTORE_SAVE_TIMEOUT_MS
+          );
+          firestorePin = fresh.adminPin;
+        } catch (err) {
+          if (!firestorePin) {
+            const localFallback = getLegacyLocalStorageAdminPin();
+            if (localFallback && cleanInput === localFallback) {
+              setPinInput('');
+              onUnlock(`firestore-admin-${Date.now()}`);
+              return;
+            }
+            const parsed = formatFirestoreSaveError(err);
+            setAuthError(
+              parsed.userMessage ||
+                'Gagal membaca PIN Admin dari Firestore. Pastikan koneksi dan login Google aktif.'
+            );
+            return;
+          }
+        }
+      }
+
+      if (firestorePin) {
+        if (cleanInput === firestorePin) {
+          setPinInput('');
+          onUnlock(`firestore-admin-${Date.now()}`);
+        } else {
+          setAuthError('PIN Admin salah. Anda tidak memiliki akses.');
+        }
         return;
       }
-      setPinInput('');
-      onUnlock(data.token);
-    } catch (err) {
-      if (err instanceof Error && err.name === 'AbortError') {
-        setAuthError('Timeout koneksi ke server verifikasi. Cek internet Anda.');
+
+      const localFallbackPin = getLegacyLocalStorageAdminPin();
+      if (localFallbackPin) {
+        if (cleanInput === localFallbackPin) {
+          setPinInput('');
+          onUnlock(`firestore-admin-${Date.now()}`);
+        } else {
+          setAuthError('PIN Admin salah. Anda tidak memiliki akses.');
+        }
+        return;
+      }
+
+      const controller = new AbortController();
+      const timer = window.setTimeout(
+        () => controller.abort(),
+        FIRESTORE_SAVE_TIMEOUT_MS
+      );
+      try {
+        const res = await fetch('/api/admin/verify-pin', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ pin: cleanInput }),
+          signal: controller.signal,
+        });
+        const contentType = res.headers.get('content-type') || '';
+        if (contentType.includes('application/json')) {
+          const data = (await res.json().catch(() => ({}))) as {
+            token?: string;
+            error?: string;
+          };
+          if (res.ok && data.token) {
+            setPinInput('');
+            onUnlock(data.token);
+            return;
+          }
+          if (res.status === 401 || res.status === 429) {
+            setAuthError(data.error || 'PIN Admin salah.');
+            return;
+          }
+        }
+      } catch {
+        // Legacy Express server unavailable on static/multi-domain hosting
+      } finally {
+        window.clearTimeout(timer);
+      }
+
+      if (auth.currentUser) {
+        setIsConfigured(false);
+        setAuthError(
+          'PIN Admin di Firestore masih kosong. Silakan buat PIN Admin pertama kali.'
+        );
       } else {
-        setAuthError('Gagal menghubungi server verifikasi.');
+        setAuthError(
+          'Silakan login akun Google terlebih dahulu untuk membaca PIN Admin dari Firestore.'
+        );
       }
     } finally {
-      window.clearTimeout(timer);
       setAuthBusy(false);
     }
   };
@@ -489,8 +644,16 @@ export function AdminPage({
     setPinChangeErr('');
     setPinChangeMsg('');
 
-    if (newPin.trim().length < 4) {
+    const cleanCurrentPin = currentPin.trim();
+    const cleanNewPin = newPin.trim();
+    if (cleanNewPin.length < 4) {
       const msg = 'PIN baru minimal 4 karakter.';
+      setPinChangeErr(msg);
+      showToast('error', msg);
+      return;
+    }
+    if (cleanNewPin.length > 64) {
+      const msg = 'PIN baru maksimal 64 karakter.';
       setPinChangeErr(msg);
       showToast('error', msg);
       return;
@@ -503,52 +666,100 @@ export function AdminPage({
     }
 
     setPinChangeBusy(true);
-    const controller = new AbortController();
-    const timer = window.setTimeout(
-      () => controller.abort(),
-      FIRESTORE_SAVE_TIMEOUT_MS
-    );
     try {
-      const res = await fetch('/api/admin/change-pin', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${adminToken}`,
-        },
-        body: JSON.stringify({ currentPin, newPin }),
-        signal: controller.signal,
-      });
-      const data = (await res.json().catch(() => ({}))) as {
-        token?: string;
-        error?: string;
-      };
-      if (!res.ok || !data.token) {
-        const msg = data.error || 'Gagal mengganti PIN Admin.';
+      if (!auth.currentUser && onSignInAdminGoogle) {
+        await onSignInAdminGoogle().catch(() => null);
+      }
+      const activeUser = auth.currentUser;
+      if (!activeUser) {
+        const msg =
+          'Hubungkan akun Google terlebih dahulu untuk menyimpan PIN Admin ke Firestore.';
         setPinChangeErr(msg);
         showToast('error', msg);
         return;
       }
-      onUnlock(data.token);
+
+      const firestoreState = await withFirestoreTimeout(
+        readAdminPinFromFirestore(),
+        FIRESTORE_SAVE_TIMEOUT_MS
+      );
+      const existingFirestorePin = firestoreState.adminPin;
+      const localFallbackPin = getLegacyLocalStorageAdminPin();
+
+      if (existingFirestorePin) {
+        if (cleanCurrentPin !== existingFirestorePin) {
+          const msg = 'PIN lama tidak sesuai.';
+          setPinChangeErr(msg);
+          showToast('error', msg);
+          return;
+        }
+      } else if (localFallbackPin) {
+        if (cleanCurrentPin !== localFallbackPin) {
+          const msg = 'PIN lama tidak sesuai.';
+          setPinChangeErr(msg);
+          showToast('error', msg);
+          return;
+        }
+      } else if (!adminToken.startsWith('firestore-')) {
+        try {
+          const verifyRes = await fetch('/api/admin/verify-pin', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ pin: cleanCurrentPin }),
+          });
+          if (verifyRes.status === 401 || verifyRes.status === 429) {
+            const msg = 'PIN lama tidak sesuai.';
+            setPinChangeErr(msg);
+            showToast('error', msg);
+            return;
+          }
+        } catch {
+          // Ignore legacy endpoint check if unavailable
+        }
+      }
+
+      await withFirestoreTimeout(
+        saveAdminPinToFirestore(activeUser, cleanNewPin),
+        FIRESTORE_SAVE_TIMEOUT_MS
+      );
+      setLegacyLocalStorageAdminPin(cleanNewPin);
+      setDraft((prev) => ({ ...prev, adminPin: cleanNewPin }));
+
+      if (!adminToken.startsWith('firestore-')) {
+        fetch('/api/admin/change-pin', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${adminToken}`,
+          },
+          body: JSON.stringify({
+            currentPin: cleanCurrentPin,
+            newPin: cleanNewPin,
+          }),
+        }).catch(() => {});
+      }
+
       setCurrentPin('');
       setNewPin('');
       setConfirmNewPin('');
-      setPinChangeMsg('PIN Admin berhasil diperbarui dan tersimpan aman.');
-      showToast('success', 'Berhasil disimpan');
+      setPinChangeMsg(
+        'PIN Admin berhasil diperbarui dan tersimpan di Firestore.'
+      );
+      showToast('success', 'PIN Admin berhasil disimpan ke Firestore');
     } catch (err) {
+      const parsed = formatFirestoreSaveError(err);
       const msg =
-        err instanceof Error && err.name === 'AbortError'
-          ? 'Gagal menyimpan, cek internet / server timeout.'
-          : 'Gagal menghubungi server.';
+        parsed.userMessage ||
+        'Gagal menyimpan PIN Admin ke Firestore. Cek koneksi internet Anda.';
       setPinChangeErr(msg);
       showToast('error', msg);
     } finally {
-      window.clearTimeout(timer);
       setPinChangeBusy(false);
     }
   };
 
   const handleLockMenu = async () => {
-    if (adminToken) {
+    if (adminToken && !adminToken.startsWith('firestore-')) {
       await fetch('/api/admin/logout', {
         method: 'POST',
         headers: { Authorization: `Bearer ${adminToken}` },
