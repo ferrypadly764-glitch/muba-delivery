@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { signInAnonymously } from 'firebase/auth';
 import {
   AlertTriangle,
   Bike,
@@ -16,6 +17,7 @@ import { IntroSplashSequence } from './components/IntroSplashSequence';
 import { MubaJekLogo } from './components/MubaJekLogo';
 import { useFirebase } from './contexts/FirebaseContext';
 import { auth } from './firebase';
+import { reverseGeocodeGeoapify } from './services/geoapifyService';
 import {
   acceptFirestoreOrderTransaction,
   activateDriverGoOrderAdminInFirestore,
@@ -76,7 +78,6 @@ import {
   CustomerReport,
   DEFAULT_APP_CONFIG,
   DistanceMeasurementSource,
-  DRIVER_GPS_UPDATE_INTERVAL_MS,
   DRIVER_MITRA_PACKAGES,
   DRIVER_TURN_TIMEOUT_MS,
   DriverAccountDetail,
@@ -85,6 +86,7 @@ import {
   getOrderAnchorCoords,
   isDriverMitraAccessActive,
   isFareWithinAutomaticCap,
+  isHistoryOrderStatus,
   isOrderActiveExpired,
   isOrderTerminalOrExpired,
   isOrderWaitingExpired,
@@ -142,17 +144,8 @@ export default function App() {
     urlAppMode === 'driver' ? 'driver' : 'customer'
   );
   const [config, setConfig] = useState<AppConfig>(DEFAULT_APP_CONFIG);
-  const [gmpQuotaExceeded, setGmpQuotaExceeded] = useState<boolean>(false);
   const handleIntroComplete = useCallback(() => {
     setShowIntroSplash(false);
-  }, []);
-
-  useEffect(() => {
-    const handleQuotaEvent = () => setGmpQuotaExceeded(true);
-    window.addEventListener('gmp-quota-exceeded', handleQuotaEvent);
-    return () => {
-      window.removeEventListener('gmp-quota-exceeded', handleQuotaEvent);
-    };
   }, []);
   const [cloudCustomerOrders, setCloudCustomerOrders] = useState<Order[]>([]);
   const [cloudDriverAssigned, setCloudDriverAssigned] = useState<Order[]>([]);
@@ -594,14 +587,9 @@ export default function App() {
 
           const fallbackAddr = `Lokasi GPS (${coords.lat.toFixed(5)}, ${coords.lng.toFixed(5)})`;
           try {
-            const res = await fetch(
-              `/api/maps/reverse-geocode?lat=${encodeURIComponent(coords.lat)}&lng=${encodeURIComponent(coords.lng)}`
-            );
-            const data = (await res.json().catch(() => ({}))) as {
-              address?: string;
-              fallbackLabel?: string;
-            };
-            const resolved = data.address || data.fallbackLabel || fallbackAddr;
+            const rev = await reverseGeocodeGeoapify(coords);
+            const resolved =
+              !rev.outOfRange && rev.address ? rev.address : fallbackAddr;
             setAutoPickupAddress(resolved);
             setGpsStatus(`GPS aktif & terdeteksi: ${resolved}`);
           } catch {
@@ -635,7 +623,7 @@ export default function App() {
     requestUserGps();
   }, [requestUserGps]);
 
-  // MANDATORY DRIVER GPS + REALTIME FIRESTORE UPDATE EVERY 10 SECONDS WHILE ONLINE
+  // REALTIME DRIVER GPS STREAMING VIA watchPosition (5-8s THROTTLED FIRESTORE SYNC, NO POLLING INTERVAL)
   useEffect(() => {
     if (!authReady || !user || !driverIsOnline) {
       return;
@@ -643,13 +631,29 @@ export default function App() {
 
     let cancelled = false;
     let watchId: number | null = null;
+    let lastSyncedMs = 0;
+    let lastSyncedCoords: LatLngPoint | null = null;
 
-    const pushDriverGpsSnapshot = async (coords: LatLngPoint | null) => {
+    const pushDriverGpsSnapshot = async (
+      coords: LatLngPoint | null,
+      force = false
+    ) => {
       if (cancelled || !coords) return;
       if (!isWithinIndonesia(coords.lat, coords.lng)) {
         setGpsError(OUT_OF_RANGE_MESSAGE);
         return;
       }
+
+      const now = Date.now();
+      const movedMeters = lastSyncedCoords
+        ? calculateHaversineDistanceMeters(lastSyncedCoords, coords)
+        : Infinity;
+      if (!force && now - lastSyncedMs < 6000 && movedMeters < 15) {
+        return;
+      }
+
+      lastSyncedMs = now;
+      lastSyncedCoords = coords;
       try {
         await updateDriverGpsInFirestore(user, {
           isOnline: true,
@@ -670,76 +674,81 @@ export default function App() {
       }
     };
 
-    const syncNow = () => {
-      if (!navigator.geolocation) {
-        setGpsError(
-          'GPS perangkat tidak tersedia. Driver wajib menggunakan perangkat dengan GPS aktif.'
-        );
-        return;
-      }
-      navigator.geolocation.getCurrentPosition(
-        (pos) => {
-          if (cancelled) return;
-          const fresh: LatLngPoint = {
-            lat: pos.coords.latitude,
-            lng: pos.coords.longitude,
-          };
-          userCoordsRef.current = fresh;
-          setUserCoords(fresh);
-          setGpsError('');
-          void pushDriverGpsSnapshot(fresh);
-        },
-        () => {
-          if (cancelled) return;
-          if (userCoordsRef.current) {
-            void pushDriverGpsSnapshot(userCoordsRef.current);
-          } else {
-            setGpsError(
-              'GPS Driver belum aktif! Nyalakan GPS HP Anda agar lokasi driver tersimpan setiap 10 detik ke Firebase.'
-            );
-          }
-        },
-        { enableHighAccuracy: true, timeout: 7000, maximumAge: 5000 }
+    if (!navigator.geolocation) {
+      setGpsError(
+        'Aktifkan GPS di HP Anda agar peta bisa melacak.'
       );
-    };
-
-    if (navigator.geolocation) {
-      watchId = navigator.geolocation.watchPosition(
-        (pos) => {
-          if (cancelled) return;
-          const fresh: LatLngPoint = {
-            lat: pos.coords.latitude,
-            lng: pos.coords.longitude,
-          };
-          userCoordsRef.current = fresh;
-          setUserCoords(fresh);
-          setGpsError('');
-        },
-        () => {
-          if (!cancelled && !userCoordsRef.current) {
-            setGpsError(
-              'Izin GPS wajib diaktifkan selama Driver Online untuk mendeteksi order terdekat.'
-            );
-          }
-        },
-        { enableHighAccuracy: true, maximumAge: 5000 }
-      );
+      return;
     }
 
-    syncNow();
-    const intervalId = window.setInterval(
-      syncNow,
-      DRIVER_GPS_UPDATE_INTERVAL_MS
+    if (userCoordsRef.current) {
+      void pushDriverGpsSnapshot(userCoordsRef.current, true);
+    }
+
+    watchId = navigator.geolocation.watchPosition(
+      (pos) => {
+        if (cancelled) return;
+        const fresh: LatLngPoint = {
+          lat: pos.coords.latitude,
+          lng: pos.coords.longitude,
+        };
+        userCoordsRef.current = fresh;
+        setUserCoords(fresh);
+        setGpsError('');
+        void pushDriverGpsSnapshot(fresh, lastSyncedMs === 0);
+      },
+      () => {
+        if (!cancelled && !userCoordsRef.current) {
+          setGpsError(
+            'Aktifkan GPS di HP Anda agar peta bisa melacak.'
+          );
+        }
+      },
+      { enableHighAccuracy: true, timeout: 10000, maximumAge: 3000 }
     );
 
     return () => {
       cancelled = true;
-      window.clearInterval(intervalId);
       if (watchId !== null && navigator.geolocation) {
         navigator.geolocation.clearWatch(watchId);
       }
     };
   }, [authReady, user, driverIsOnline]);
+
+  // REALTIME CUSTOMER GPS WATCH WHILE HAVING AN ACTIVE ORDER
+  const hasActiveCustomerOrder = useMemo(
+    () => cloudCustomerOrders.some((o) => !isHistoryOrderStatus(o.status)),
+    [cloudCustomerOrders]
+  );
+
+  useEffect(() => {
+    if (!hasActiveCustomerOrder || driverIsOnline || !navigator.geolocation) {
+      return;
+    }
+    let cancelled = false;
+    const watchId = navigator.geolocation.watchPosition(
+      (pos) => {
+        if (cancelled) return;
+        const fresh: LatLngPoint = {
+          lat: pos.coords.latitude,
+          lng: pos.coords.longitude,
+        };
+        userCoordsRef.current = fresh;
+        setUserCoords(fresh);
+        setGpsError('');
+      },
+      () => {
+        if (!cancelled && !userCoordsRef.current) {
+          setGpsError('Aktifkan GPS di HP Anda agar peta bisa melacak.');
+        }
+      },
+      { enableHighAccuracy: true, timeout: 10000, maximumAge: 4000 }
+    );
+    return () => {
+      cancelled = true;
+      navigator.geolocation.clearWatch(watchId);
+    };
+  }, [hasActiveCustomerOrder, driverIsOnline]);
 
   // AUTO-ROTATE PRIORITY DRIVER AFTER 3 MINUTES (> 180 SECONDS) WITHOUT ACCEPTANCE
   useEffect(() => {
@@ -1006,11 +1015,16 @@ export default function App() {
   ]);
 
   const handleSaveConfig = async (nextConfig: AppConfig): Promise<boolean> => {
-    if (!adminToken || isPublicShareMode || !user || !isCloudAdmin) {
+    if (!adminToken || isPublicShareMode) {
       return false;
     }
+    let activeUser = auth.currentUser || user;
+    if (!activeUser) {
+      const anonCred = await signInAnonymously(auth);
+      activeUser = anonCred.user;
+    }
     const savedConfig = await withFirestoreTimeout(
-      saveAppSettingsToFirestore(user, nextConfig),
+      saveAppSettingsToFirestore(activeUser, nextConfig),
       FIRESTORE_SAVE_TIMEOUT_MS
     );
     setConfig(savedConfig);
@@ -1018,11 +1032,16 @@ export default function App() {
   };
 
   const handleResetConfig = async (): Promise<boolean> => {
-    if (!adminToken || isPublicShareMode || !user || !isCloudAdmin) {
+    if (!adminToken || isPublicShareMode) {
       return false;
     }
+    let activeUser = auth.currentUser || user;
+    if (!activeUser) {
+      const anonCred = await signInAnonymously(auth);
+      activeUser = anonCred.user;
+    }
     await withFirestoreTimeout(
-      saveAppSettingsToFirestore(user, DEFAULT_APP_CONFIG),
+      saveAppSettingsToFirestore(activeUser, DEFAULT_APP_CONFIG),
       FIRESTORE_SAVE_TIMEOUT_MS
     );
     setConfig(DEFAULT_APP_CONFIG);
@@ -1118,15 +1137,9 @@ export default function App() {
       distanceKm: payload.distanceKm,
       distanceKM: payload.distanceKm,
       jarakKM: payload.distanceKm,
-      distanceSource: payload.distanceSource || 'haversine_gps',
-      mapyangdipakai:
-        payload.mapProvider === 'Google' || payload.mapyangdipakai === 'Google'
-          ? 'Google'
-          : 'osm',
-      mapProvider:
-        payload.mapProvider === 'Google' || payload.mapyangdipakai === 'Google'
-          ? 'Google'
-          : 'osm',
+      distanceSource: 'geoapify_routing',
+      mapyangdipakai: 'osm',
+      mapProvider: 'osm',
       measurementId: `meas_${orderId}`,
       distanceProof: payload.distanceProof,
       fareAmount: lockedFare,
@@ -1954,34 +1967,6 @@ export default function App() {
 
   return (
     <div className="min-h-screen bg-slate-50 text-slate-900 flex flex-col animate-splash-enter">
-      {gmpQuotaExceeded && (
-        <div
-          role="alert"
-          className="sticky top-0 z-50 bg-amber-50 border-b border-amber-300 px-4 py-2 text-xs text-amber-950 flex items-center justify-between gap-3 shadow-xs"
-        >
-          <div className="flex items-center gap-2 min-w-0">
-            <AlertTriangle className="w-4 h-4 text-amber-700 shrink-0" />
-            <span className="font-semibold">
-              Kuota Google Maps API tercapai atau dibatasi. Anda tetap dapat memakai peta utama OpenStreetMap.{' '}
-              <a
-                href="https://developers.google.com/maps/ai/ai-studio?utm_campaign=gmp_mcp_codeassist_v1_aistudio#quota_exceeded_errors"
-                target="_blank"
-                rel="noopener noreferrer"
-                className="underline font-bold text-teal-800 hover:text-teal-950"
-              >
-                Info kuota Google Maps
-              </a>
-            </span>
-          </div>
-          <button
-            type="button"
-            onClick={() => setGmpQuotaExceeded(false)}
-            className="px-2.5 py-1 rounded-lg bg-white border border-amber-300 text-amber-950 font-bold hover:bg-amber-100 shrink-0"
-          >
-            Tutup
-          </button>
-        </div>
-      )}
 
       {/* Top Navigation Bar */}
       <header className="bg-white/95 backdrop-blur-md border-b border-slate-200 md:sticky md:top-0 z-30">
@@ -2112,6 +2097,8 @@ export default function App() {
             userCoords={userCoords}
             autoPickupAddress={autoPickupAddress}
             gpsStatus={gpsStatus}
+            gpsError={gpsError}
+            onlineDrivers={onlineDrivers}
             onRequestGps={requestUserGps}
             onSignInGoogle={() => signInWithGoogle('customer')}
             onCreateOrder={handleCreateOrder}

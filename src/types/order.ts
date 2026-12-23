@@ -8,12 +8,8 @@ export type OrderStatus =
   | 'diproses';
 export type ServiceType = 'BIKE' | 'DELIVERY';
 export type PaymentMethodChoice = 'QRIS DANA' | 'NO. DANA' | 'REK. BRI';
-export type MapProviderChoice = 'osm' | 'Google';
-export type DistanceMeasurementSource =
-  | 'osrm_openstreetmap'
-  | 'haversine_gps'
-  | 'google_distance_matrix'
-  | 'google_routes';
+export type MapProviderChoice = 'osm';
+export type DistanceMeasurementSource = 'geoapify_routing';
 
 export const ORDER_SEARCH_TIMEOUT_MS = 15 * 60 * 1000; // 15 menit mencari driver -> otomatis batal
 export const ORDER_ACTIVE_TIMEOUT_MS = 3 * 3600 * 1000; // 3 jam diterima driver -> otomatis selesai
@@ -191,7 +187,21 @@ export interface Order {
   patokanRestoGoFoodUpdatedAt?: string;
   patokanTujuanGoFood?: string;
   patokanTujuanGoFoodUpdatedAt?: string;
+  vcStatus?: VcStatus;
+  vcStartedAt?: string;
+  vcEndedAt?: string;
+  vcCallId?: string;
+  callerId?: string;
+  receiverId?: string;
+  callerName?: string;
+  receiverName?: string;
+  callerPhotoUrl?: string;
+  receiverPhotoUrl?: string;
+  driverPhotoUrl?: string;
+  customerPhotoUrl?: string;
 }
+
+export type VcStatus = 'memanggil' | 'tersambung' | 'ditolak' | 'selesai';
 
 export type PatokanFieldKey =
   | 'patokanJemputBike'
@@ -858,90 +868,6 @@ export function getOrderAnchorCoords(order: Order): LatLngPoint | undefined {
   return order.pickupCoords || order.customerCoords;
 }
 
-export function calculateCoordsDistanceKm(
-  a: LatLngPoint,
-  b: LatLngPoint
-): number {
-  const kmDirect = calculateHaversineDistanceKm(a, b);
-  const roadFactor = 1.35;
-  return Math.max(0.2, Math.round(kmDirect * roadFactor * 10) / 10);
-}
-
-export function estimateLandmarkDistanceKm(
-  pickup: string,
-  destination: string,
-  landmarks: SekayuLandmark[] = SEKAYU_LANDMARKS
-): number | null {
-  const p = landmarks.find(
-    (l) => l.name.toLowerCase() === pickup.trim().toLowerCase()
-  );
-  const d = landmarks.find(
-    (l) => l.name.toLowerCase() === destination.trim().toLowerCase()
-  );
-  if (!p || !d) return null;
-  if (p.name === d.name) return 1.0;
-  return calculateCoordsDistanceKm({ lat: p.lat, lng: p.lng }, { lat: d.lat, lng: d.lng });
-}
-
-export function buildGoogleMapsSearchUrl(
-  address: string,
-  coords?: LatLngPoint
-): string {
-  const query = coords ? `${coords.lat},${coords.lng}` : address.trim();
-  return `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(query || 'Indonesia')}`;
-}
-
-export function buildDriverRouteToPickupAndDestUrl(options: {
-  driverCoords?: LatLngPoint | null;
-  pickupAddress: string;
-  pickupCoords?: LatLngPoint;
-  destinationAddress: string;
-  destinationCoords?: LatLngPoint;
-}): string {
-  const pickupTarget = options.pickupCoords
-    ? `${options.pickupCoords.lat},${options.pickupCoords.lng}`
-    : options.pickupAddress.trim();
-  const destTarget = options.destinationCoords
-    ? `${options.destinationCoords.lat},${options.destinationCoords.lng}`
-    : options.destinationAddress.trim();
-
-  const url = new URL('https://www.google.com/maps/dir/');
-  url.searchParams.set('api', '1');
-  if (options.driverCoords) {
-    url.searchParams.set(
-      'origin',
-      `${options.driverCoords.lat},${options.driverCoords.lng}`
-    );
-  }
-  url.searchParams.set('waypoints', pickupTarget);
-  url.searchParams.set('destination', destTarget);
-  url.searchParams.set('travelmode', 'driving');
-  return url.toString();
-}
-
-export function buildDriverNavigateToPickupUrl(options: {
-  driverCoords?: LatLngPoint | null;
-  pickupAddress: string;
-  pickupCoords?: LatLngPoint;
-}): string {
-  const pickupTarget = options.pickupCoords
-    ? `${options.pickupCoords.lat},${options.pickupCoords.lng}`
-    : options.pickupAddress.trim();
-
-  const url = new URL('https://www.google.com/maps/dir/');
-  url.searchParams.set('api', '1');
-  if (options.driverCoords) {
-    url.searchParams.set(
-      'origin',
-      `${options.driverCoords.lat},${options.driverCoords.lng}`
-    );
-  }
-  url.searchParams.set('destination', pickupTarget);
-  url.searchParams.set('travelmode', 'driving');
-  url.searchParams.set('dir_action', 'navigate');
-  return url.toString();
-}
-
 export function formatTimeWib(isoDate: string): string {
   try {
     return new Date(isoDate).toLocaleTimeString('id-ID', {
@@ -1002,9 +928,9 @@ export const ADMIN_REPORT_WHATSAPP_NUMBER = '083801600285';
 
 export function buildNearestPolresMapsUrl(coords?: LatLngPoint | null): string {
   if (coords && Number.isFinite(coords.lat) && Number.isFinite(coords.lng)) {
-    return `https://www.google.com/maps/search/polres+terdekat/@${coords.lat},${coords.lng},14z`;
+    return `https://www.openstreetmap.org/search?query=polres#map=14/${coords.lat}/${coords.lng}`;
   }
-  return 'https://www.google.com/maps/search/?api=1&query=polres+terdekat';
+  return 'https://www.openstreetmap.org/search?query=polres+terdekat';
 }
 
 export function buildAdminWhatsAppReportUrl(

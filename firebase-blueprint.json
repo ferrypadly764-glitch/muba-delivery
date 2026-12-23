@@ -288,7 +288,22 @@
         "acceptedAt": { "type": "string", "maxLength": 40 },
         "completedAt": { "type": "string", "maxLength": 40 },
         "cancelledAt": { "type": "string", "maxLength": 40 },
-        "cancelReason": { "type": "string", "maxLength": 200 }
+        "cancelReason": { "type": "string", "maxLength": 200 },
+        "vcStatus": {
+          "type": "string",
+          "enum": ["memanggil", "tersambung", "ditolak", "selesai"]
+        },
+        "vcStartedAt": { "type": "string", "maxLength": 64 },
+        "vcEndedAt": { "type": "string", "maxLength": 64 },
+        "vcCallId": { "type": "string", "maxLength": 128 },
+        "callerId": { "type": "string", "maxLength": 128 },
+        "receiverId": { "type": "string", "maxLength": 128 },
+        "callerName": { "type": "string", "maxLength": 120 },
+        "receiverName": { "type": "string", "maxLength": 120 },
+        "callerPhotoUrl": { "type": "string", "maxLength": 350000 },
+        "receiverPhotoUrl": { "type": "string", "maxLength": 350000 },
+        "driverPhotoUrl": { "type": "string", "maxLength": 350000 },
+        "customerPhotoUrl": { "type": "string", "maxLength": 350000 }
       },
       "required": [
         "id",
@@ -880,6 +895,14 @@
     "/shareLinks/{linkId}": {
       "schema": { "$ref": "#/entities/ShareLinkRecord" },
       "description": "Admin-managed public, dedicated customer, and dedicated driver application share links synchronized via Firebase."
+    },
+    "/orders/{orderId}/vcSessions/{sessionId}": {
+      "schema": { "$ref": "#/entities/OrderRecord" },
+      "description": "WebRTC offer and answer signaling state per Video Call session under an order."
+    },
+    "/orders/{orderId}/vcSessions/{sessionId}/candidates/{candidateId}": {
+      "schema": { "$ref": "#/entities/OrderRecord" },
+      "description": "WebRTC ICE candidates (STUN/TURN/host) exchanged two-way via Firestore."
     }
   }
 }

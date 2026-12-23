@@ -66,6 +66,7 @@ import {
   SekayuLandmark,
   ServiceType,
   ShareLinkType,
+  VcStatus,
 } from '../types/order';
 import { calculateFare } from '../utils/fare';
 
@@ -671,21 +672,9 @@ function mapOrderDoc(data: Record<string, unknown>, docId: string): Order {
         : undefined,
     distanceKm: safeDistanceKm,
     distanceKM: safeDistanceKm,
-    distanceSource:
-      data.distanceSource === 'osrm_openstreetmap' ||
-      data.distanceSource === 'google_distance_matrix' ||
-      data.distanceSource === 'google_routes' ||
-      data.distanceSource === 'haversine_gps'
-        ? data.distanceSource
-        : undefined,
-    mapyangdipakai:
-      data.mapProvider === 'Google' || data.mapyangdipakai === 'Google'
-        ? 'Google'
-        : 'osm',
-    mapProvider:
-      data.mapProvider === 'Google' || data.mapyangdipakai === 'Google'
-        ? 'Google'
-        : 'osm',
+    distanceSource: 'geoapify_routing',
+    mapyangdipakai: 'osm',
+    mapProvider: 'osm',
     measurementId:
       typeof data.measurementId === 'string' ? data.measurementId : undefined,
     distanceProof:
@@ -782,6 +771,57 @@ function mapOrderDoc(data: Record<string, unknown>, docId: string): Order {
     patokanTujuanGoFoodUpdatedAt: data.patokanTujuanGoFoodUpdatedAt
       ? toIsoString(data.patokanTujuanGoFoodUpdatedAt)
       : undefined,
+    vcStatus:
+      data.vcStatus === 'memanggil' ||
+      data.vcStatus === 'tersambung' ||
+      data.vcStatus === 'ditolak' ||
+      data.vcStatus === 'selesai'
+        ? (data.vcStatus as VcStatus)
+        : undefined,
+    vcStartedAt:
+      typeof data.vcStartedAt === 'string' && data.vcStartedAt
+        ? data.vcStartedAt
+        : undefined,
+    vcEndedAt:
+      typeof data.vcEndedAt === 'string' && data.vcEndedAt
+        ? data.vcEndedAt
+        : undefined,
+    vcCallId:
+      typeof data.vcCallId === 'string' && data.vcCallId
+        ? data.vcCallId
+        : undefined,
+    callerId:
+      typeof data.callerId === 'string' && data.callerId
+        ? data.callerId
+        : undefined,
+    receiverId:
+      typeof data.receiverId === 'string' && data.receiverId
+        ? data.receiverId
+        : undefined,
+    callerName:
+      typeof data.callerName === 'string' && data.callerName
+        ? data.callerName
+        : undefined,
+    receiverName:
+      typeof data.receiverName === 'string' && data.receiverName
+        ? data.receiverName
+        : undefined,
+    callerPhotoUrl:
+      typeof data.callerPhotoUrl === 'string' && data.callerPhotoUrl
+        ? data.callerPhotoUrl
+        : undefined,
+    receiverPhotoUrl:
+      typeof data.receiverPhotoUrl === 'string' && data.receiverPhotoUrl
+        ? data.receiverPhotoUrl
+        : undefined,
+    driverPhotoUrl:
+      typeof data.driverPhotoUrl === 'string' && data.driverPhotoUrl
+        ? data.driverPhotoUrl
+        : undefined,
+    customerPhotoUrl:
+      typeof data.customerPhotoUrl === 'string' && data.customerPhotoUrl
+        ? data.customerPhotoUrl
+        : undefined,
   };
 }
 
@@ -1030,21 +1070,9 @@ export function subscribeSingleOpenDispatch(
             : undefined,
         distanceKm: safeDistKm,
         distanceKM: safeDistKm,
-        distanceSource:
-          data.distanceSource === 'osrm_openstreetmap' ||
-          data.distanceSource === 'google_distance_matrix' ||
-          data.distanceSource === 'google_routes' ||
-          data.distanceSource === 'haversine_gps'
-            ? data.distanceSource
-            : undefined,
-        mapyangdipakai:
-          data.mapProvider === 'Google' || data.mapyangdipakai === 'Google'
-            ? 'Google'
-            : 'osm',
-        mapProvider:
-          data.mapProvider === 'Google' || data.mapyangdipakai === 'Google'
-            ? 'Google'
-            : 'osm',
+        distanceSource: 'geoapify_routing',
+        mapyangdipakai: 'osm',
+        mapProvider: 'osm',
         fareAmount: lockedFare,
         price: lockedFare,
         priceLocked: data.priceLocked === true,
@@ -1246,21 +1274,9 @@ export function subscribeDriverOpenDispatch(
               : undefined,
           distanceKm: safeDistKm,
           distanceKM: safeDistKm,
-          distanceSource:
-            data.distanceSource === 'osrm_openstreetmap' ||
-            data.distanceSource === 'google_distance_matrix' ||
-            data.distanceSource === 'google_routes' ||
-            data.distanceSource === 'haversine_gps'
-              ? data.distanceSource
-              : undefined,
-          mapyangdipakai:
-            data.mapProvider === 'Google' || data.mapyangdipakai === 'Google'
-              ? 'Google'
-              : 'osm',
-          mapProvider:
-            data.mapProvider === 'Google' || data.mapyangdipakai === 'Google'
-              ? 'Google'
-              : 'osm',
+          distanceSource: 'geoapify_routing',
+          mapyangdipakai: 'osm',
+          mapProvider: 'osm',
           fareAmount: lockedFare,
           price: lockedFare,
           priceLocked: data.priceLocked === true,
@@ -1442,14 +1458,8 @@ export function subscribeDriverCancelledDispatch(
               : String(data.destinationAddress || 'Tujuan terkonfirmasi'),
           distanceKm: safeDistKm,
           distanceKM: safeDistKm,
-          mapyangdipakai:
-            data.mapProvider === 'Google' || data.mapyangdipakai === 'Google'
-              ? 'Google'
-              : 'osm',
-          mapProvider:
-            data.mapProvider === 'Google' || data.mapyangdipakai === 'Google'
-              ? 'Google'
-              : 'osm',
+          mapyangdipakai: 'osm',
+          mapProvider: 'osm',
           fareAmount: lockedFare,
           price: lockedFare,
           priceLocked: data.priceLocked === true,
@@ -1747,18 +1757,8 @@ export async function createFirestoreOrderAtomic(
       ? order.customerCoords
       : order.pickupCoords;
   const measurementId = sanitizeId(order.measurementId || `meas_${orderId}`);
-  const distanceSource: DistanceMeasurementSource =
-    order.distanceSource === 'osrm_openstreetmap'
-      ? 'osrm_openstreetmap'
-      : order.distanceSource === 'google_routes'
-        ? 'google_routes'
-        : order.distanceSource === 'google_distance_matrix'
-          ? 'google_distance_matrix'
-          : 'haversine_gps';
-  const mapUsed: MapProviderChoice =
-    order.mapProvider === 'Google' || order.mapyangdipakai === 'Google'
-      ? 'Google'
-      : 'osm';
+  const distanceSource: DistanceMeasurementSource = 'geoapify_routing';
+  const mapUsed: MapProviderChoice = 'osm';
   const distanceProof = clampStr(order.distanceProof, 128, '');
 
   const computedFoodTotal =

@@ -468,10 +468,10 @@ function isWithinIndonesia(lat: number, lng: number): boolean {
   );
 }
 
-function getServerGoogleMapsKey(): string {
+function getServerGeoapifyKey(): string {
   const fromEnv = (
-    process.env.GOOGLE_MAPS_API_KEY ||
-    process.env.VITE_GOOGLE_MAPS_API_KEY ||
+    process.env.GEOAPIFY_API_KEY ||
+    process.env.VITE_GEOAPIFY_API_KEY ||
     ''
   ).trim();
   if (fromEnv) return fromEnv;
@@ -485,7 +485,7 @@ function getServerGoogleMapsKey(): string {
         const trimmed = line.trim();
         if (!trimmed || trimmed.startsWith('#')) continue;
         const match = trimmed.match(
-          /^(?:export\s+)?(?:GOOGLE_MAPS_API_KEY|VITE_GOOGLE_MAPS_API_KEY)\s*=\s*(.+)$/
+          /^(?:export\s+)?(?:GEOAPIFY_API_KEY|VITE_GEOAPIFY_API_KEY)\s*=\s*(.+)$/
         );
         if (match) {
           const val = match[1].trim().replace(/^['"]|['"]$/g, '').trim();
@@ -499,45 +499,33 @@ function getServerGoogleMapsKey(): string {
   return '';
 }
 
-function calculateDirectHaversineKm(
-  aLat: number,
-  aLng: number,
-  bLat: number,
-  bLng: number
-): number {
-  const toRad = (deg: number) => (deg * Math.PI) / 180;
-  const R = 6371;
-  const dLat = toRad(bLat - aLat);
-  const dLng = toRad(bLng - aLng);
-  const h =
-    Math.sin(dLat / 2) * Math.sin(dLat / 2) +
-    Math.cos(toRad(aLat)) *
-      Math.cos(toRad(bLat)) *
-      Math.sin(dLng / 2) *
-      Math.sin(dLng / 2);
-  const c = 2 * Math.atan2(Math.sqrt(h), Math.sqrt(1 - h));
-  return R * c;
-}
-
-function build50KmViewbox(lat: number, lng: number): string {
-  const deltaLat = 50 / 111.32;
-  const cosLat = Math.max(0.2, Math.cos((lat * Math.PI) / 180));
-  const deltaLng = 50 / (111.32 * cosLat);
-  const minLng = Math.max(INDONESIA_MIN_LNG, lng - deltaLng);
-  const maxLng = Math.min(INDONESIA_MAX_LNG, lng + deltaLng);
-  const minLat = Math.max(INDONESIA_MIN_LAT, lat - deltaLat);
-  const maxLat = Math.min(INDONESIA_MAX_LAT, lat + deltaLat);
-  return `${minLng.toFixed(6)},${maxLat.toFixed(6)},${maxLng.toFixed(6)},${minLat.toFixed(6)}`;
-}
-
-function calculateServerHaversineKm(
-  aLat: number,
-  aLng: number,
-  bLat: number,
-  bLng: number
-): number {
-  const directKm = calculateDirectHaversineKm(aLat, aLng, bLat, bLng);
-  return Math.max(0.1, Math.round(directKm * 1.35 * 10) / 10);
+function extractGeoapifyPolyline(geometry?: {
+  type?: string;
+  coordinates?: unknown;
+}): Array<[number, number]> {
+  if (!geometry || !Array.isArray(geometry.coordinates)) return [];
+  if (geometry.type === 'LineString') {
+    return (geometry.coordinates as Array<[number, number]>)
+      .filter((pt) => Array.isArray(pt) && pt.length >= 2)
+      .map(([lng, lat]) => [Number(lat), Number(lng)] as [number, number])
+      .filter(([lat, lng]) => Number.isFinite(lat) && Number.isFinite(lng));
+  }
+  if (geometry.type === 'MultiLineString') {
+    const out: Array<[number, number]> = [];
+    for (const seg of geometry.coordinates as Array<Array<[number, number]>>) {
+      if (!Array.isArray(seg)) continue;
+      for (const pt of seg) {
+        if (!Array.isArray(pt) || pt.length < 2) continue;
+        const lat = Number(pt[1]);
+        const lng = Number(pt[0]);
+        if (Number.isFinite(lat) && Number.isFinite(lng)) {
+          out.push([lat, lng]);
+        }
+      }
+    }
+    return out;
+  }
+  return [];
 }
 
 function calculateServerFare(distanceKm: number): number {
@@ -896,11 +884,114 @@ async function startServer() {
     });
   });
 
-  // Server-side Reverse Geocoding: OpenStreetMap Nominatim (default) or Google Geocoding REST API (only when provider=google)
-  app.get('/api/maps/reverse-geocode', async (req, res) => {
+  // Single-System Geoapify: Snap-to-Road, Motorcycle Routing, Reverse & Place Search
+  app.post('/api/geoapify/snap-point', async (req, res) => {
+    const body = (req.body || {}) as { lat?: unknown; lng?: unknown };
+    const lat = Number(body.lat);
+    const lng = Number(body.lng);
+
+    if (!isWithinIndonesia(lat, lng)) {
+      res.status(400).json({
+        error: OUT_OF_RANGE_MESSAGE,
+        outOfRange: true,
+      });
+      return;
+    }
+
+    const apiKey = getServerGeoapifyKey();
+    if (!apiKey) {
+      res.status(503).json({
+        missingApiKey: true,
+        error: 'GEOAPIFY_API_KEY belum dikonfigurasi di server.',
+      });
+      return;
+    }
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 5500);
+    try {
+      const roadUrl = new URL('https://api.geoapify.com/v1/nearest/roads');
+      roadUrl.searchParams.set('points', `${lng},${lat}`);
+      roadUrl.searchParams.set('apiKey', apiKey);
+
+      const roadRes = await fetch(roadUrl.toString(), { signal: controller.signal });
+      if (roadRes.ok) {
+        const roadData = (await roadRes.json()) as {
+          features?: Array<{
+            geometry?: { type?: string; coordinates?: unknown };
+            properties?: { name?: string; road?: string };
+          }>;
+        };
+        const feat = roadData.features?.[0];
+        let snappedLng = lng;
+        let snappedLat = lat;
+        if (feat?.geometry?.type === 'Point' && Array.isArray(feat.geometry.coordinates)) {
+          const c = feat.geometry.coordinates as [number, number];
+          if (isWithinIndonesia(Number(c[1]), Number(c[0]))) {
+            snappedLng = Number(c[0]);
+            snappedLat = Number(c[1]);
+          }
+        } else if (
+          feat?.geometry?.type === 'LineString' &&
+          Array.isArray(feat.geometry.coordinates) &&
+          Array.isArray(feat.geometry.coordinates[0])
+        ) {
+          const c = feat.geometry.coordinates[0] as [number, number];
+          if (isWithinIndonesia(Number(c[1]), Number(c[0]))) {
+            snappedLng = Number(c[0]);
+            snappedLat = Number(c[1]);
+          }
+        }
+        res.json({
+          snapped: true,
+          lat: snappedLat,
+          lng: snappedLng,
+          roadName: feat?.properties?.name || feat?.properties?.road || '',
+        });
+        return;
+      }
+
+      // Fallback snap using Geoapify Routing waypoint snap
+      const routeUrl = new URL('https://api.geoapify.com/v1/routing');
+      routeUrl.searchParams.set('waypoints', `${lat},${lng}|${lat},${lng}`);
+      routeUrl.searchParams.set('mode', 'motorcycle');
+      routeUrl.searchParams.set('apiKey', apiKey);
+      const rRes = await fetch(routeUrl.toString(), { signal: controller.signal });
+      if (rRes.ok) {
+        const rData = (await rRes.json()) as {
+          features?: Array<{
+            properties?: {
+              waypoints?: Array<{ location?: [number, number] }>;
+            };
+          }>;
+        };
+        const loc = rData.features?.[0]?.properties?.waypoints?.[0]?.location;
+        if (
+          Array.isArray(loc) &&
+          loc.length >= 2 &&
+          isWithinIndonesia(Number(loc[1]), Number(loc[0]))
+        ) {
+          res.json({
+            snapped: true,
+            lat: Number(loc[1]),
+            lng: Number(loc[0]),
+            roadName: '',
+          });
+          return;
+        }
+      }
+
+      res.json({ snapped: false, lat, lng, roadName: '' });
+    } catch {
+      res.json({ snapped: false, lat, lng, roadName: '' });
+    } finally {
+      clearTimeout(timer);
+    }
+  });
+
+  app.get('/api/geoapify/reverse', async (req, res) => {
     const lat = Number(req.query.lat);
     const lng = Number(req.query.lng);
-    const provider = String(req.query.provider || '').trim().toLowerCase();
 
     if (!isWithinIndonesia(lat, lng)) {
       res.status(400).json({
@@ -911,148 +1002,69 @@ async function startServer() {
     }
 
     const fallbackLabel = `Lokasi GPS (${lat.toFixed(5)}, ${lng.toFixed(5)})`;
-    let googleQuotaExceeded = false;
-
-    if (provider === 'google') {
-      const apiKey = getServerGoogleMapsKey();
-      if (apiKey) {
-        const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(), 5500);
-        try {
-          const gUrl = new URL('https://maps.googleapis.com/maps/api/geocode/json');
-          gUrl.searchParams.set('latlng', `${lat},${lng}`);
-          gUrl.searchParams.set('language', 'id');
-          gUrl.searchParams.set('region', 'id');
-          gUrl.searchParams.set('key', apiKey);
-
-          const gRes = await fetch(gUrl.toString(), { signal: controller.signal });
-          if (gRes.status === 429) {
-            googleQuotaExceeded = true;
-          } else if (gRes.ok) {
-            const gData = (await gRes.json()) as {
-              status?: string;
-              results?: Array<{
-                formatted_address?: string;
-                types?: string[];
-                address_components?: Array<{
-                  short_name?: string;
-                  types?: string[];
-                }>;
-              }>;
-            };
-            if (gData.status === 'OVER_QUERY_LIMIT') {
-              googleQuotaExceeded = true;
-            } else if (
-              gData.status === 'OK' &&
-              Array.isArray(gData.results) &&
-              gData.results.length > 0
-            ) {
-              const preferred =
-                gData.results.find((r) => {
-                  const types = r.types || [];
-                  return (
-                    !types.includes('plus_code') &&
-                    (types.includes('street_address') ||
-                      types.includes('premise') ||
-                      types.includes('subpremise') ||
-                      types.includes('establishment') ||
-                      types.includes('point_of_interest') ||
-                      types.includes('route'))
-                  );
-                }) ||
-                gData.results.find((r) => !(r.types || []).includes('plus_code')) ||
-                gData.results[0];
-
-              const countryComp = preferred?.address_components?.find((c) =>
-                (c.types || []).includes('country')
-              );
-              if (
-                countryComp?.short_name &&
-                countryComp.short_name.toUpperCase() !== 'ID'
-              ) {
-                res.status(400).json({
-                  error: OUT_OF_RANGE_MESSAGE,
-                  outOfRange: true,
-                });
-                return;
-              }
-
-              const formatted = preferred?.formatted_address?.trim();
-              if (formatted) {
-                res.json({
-                  address: formatted,
-                  source: 'google_geocoding',
-                });
-                return;
-              }
-            }
-          }
-        } catch {
-          // Graceful fallback to OpenStreetMap Nominatim below
-        } finally {
-          clearTimeout(timer);
-        }
-      }
-    }
-
-    try {
-      const nomUrl = new URL('https://nominatim.openstreetmap.org/reverse');
-      nomUrl.searchParams.set('format', 'json');
-      nomUrl.searchParams.set('lat', String(lat));
-      nomUrl.searchParams.set('lon', String(lng));
-      nomUrl.searchParams.set('accept-language', 'id');
-
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 5000);
-      try {
-        const nomRes = await fetch(nomUrl.toString(), {
-          signal: controller.signal,
-          headers: {
-            'User-Agent': 'MubaJekApp/1.0 (https://mubajek.id)',
-          },
-        });
-        if (nomRes.ok) {
-          const nomData = (await nomRes.json()) as {
-            display_name?: string;
-            address?: { country_code?: string };
-          };
-          const cc = nomData.address?.country_code?.toLowerCase();
-          if (cc && cc !== 'id') {
-            res.status(400).json({
-              error: OUT_OF_RANGE_MESSAGE,
-              outOfRange: true,
-            });
-            return;
-          }
-          if (nomData.display_name && nomData.display_name.trim()) {
-            res.json({
-              address: nomData.display_name.trim(),
-              source: 'openstreetmap_nominatim',
-              ...(googleQuotaExceeded ? { quotaExceeded: true } : {}),
-            });
-            return;
-          }
-        }
-      } finally {
-        clearTimeout(timer);
-      }
-
+    const apiKey = getServerGeoapifyKey();
+    if (!apiKey) {
       res.json({
         address: fallbackLabel,
         fallbackLabel,
-        ...(googleQuotaExceeded ? { quotaExceeded: true } : {}),
+        source: 'geoapify_coordinates',
+      });
+      return;
+    }
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 5500);
+    try {
+      const geoUrl = new URL('https://api.geoapify.com/v1/geocode/reverse');
+      geoUrl.searchParams.set('lat', String(lat));
+      geoUrl.searchParams.set('lon', String(lng));
+      geoUrl.searchParams.set('lang', 'id');
+      geoUrl.searchParams.set('apiKey', apiKey);
+
+      const geoRes = await fetch(geoUrl.toString(), { signal: controller.signal });
+      if (geoRes.ok) {
+        const geoData = (await geoRes.json()) as {
+          features?: Array<{
+            properties?: {
+              formatted?: string;
+              country_code?: string;
+            };
+          }>;
+        };
+        const props = geoData.features?.[0]?.properties;
+        const cc = props?.country_code?.toLowerCase();
+        if (cc && cc !== 'id') {
+          res.status(400).json({
+            error: OUT_OF_RANGE_MESSAGE,
+            outOfRange: true,
+          });
+          return;
+        }
+        if (props?.formatted && props.formatted.trim()) {
+          res.json({
+            address: props.formatted.trim(),
+            source: 'geoapify_reverse',
+          });
+          return;
+        }
+      }
+      res.json({
+        address: fallbackLabel,
+        fallbackLabel,
+        source: 'geoapify_coordinates',
       });
     } catch {
       res.json({
         address: fallbackLabel,
         fallbackLabel,
-        ...(googleQuotaExceeded ? { quotaExceeded: true } : {}),
+        source: 'geoapify_coordinates',
       });
+    } finally {
+      clearTimeout(timer);
     }
   });
 
-  // Server-side Forward Place Search via free OpenStreetMap Nominatim (Seluruh Indonesia + viewbox 50 KM dari HP user)
-  app.post('/api/maps/search-places', async (req, res) => {
+  app.post('/api/geoapify/search', async (req, res) => {
     const body = (req.body || {}) as {
       query?: unknown;
       cityName?: unknown;
@@ -1071,560 +1083,242 @@ async function startServer() {
       return;
     }
 
-    const searchQuery =
-      !hasBias &&
-      cityName &&
-      !rawQuery.toLowerCase().includes(cityName.toLowerCase()) &&
-      rawQuery.split(/\s+/).length <= 3
+    const apiKey = getServerGeoapifyKey();
+    if (!apiKey) {
+      res.status(503).json({
+        missingApiKey: true,
+        error: 'GEOAPIFY_API_KEY belum dikonfigurasi di server.',
+        places: [],
+      });
+      return;
+    }
+
+    const searchText =
+      cityName && !rawQuery.toLowerCase().includes(cityName.toLowerCase())
         ? `${rawQuery}, ${cityName}, Indonesia`
-        : rawQuery.toLowerCase().includes('indonesia')
-          ? rawQuery
-          : `${rawQuery}, Indonesia`;
+        : rawQuery;
 
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 5500);
     try {
-      const nomUrl = new URL('https://nominatim.openstreetmap.org/search');
-      nomUrl.searchParams.set('format', 'json');
-      nomUrl.searchParams.set('limit', '10');
-      nomUrl.searchParams.set('countrycodes', 'id');
-      nomUrl.searchParams.set('accept-language', 'id');
-      nomUrl.searchParams.set('q', searchQuery);
+      const geoUrl = new URL('https://api.geoapify.com/v1/geocode/search');
+      geoUrl.searchParams.set('text', searchText);
+      geoUrl.searchParams.set('filter', 'countrycode:id');
+      geoUrl.searchParams.set('lang', 'id');
+      geoUrl.searchParams.set('limit', '6');
       if (hasBias) {
-        nomUrl.searchParams.set('viewbox', build50KmViewbox(biasLat, biasLng));
+        geoUrl.searchParams.set('bias', `proximity:${biasLng},${biasLat}`);
       }
+      geoUrl.searchParams.set('apiKey', apiKey);
 
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 5500);
-      try {
-        const nomRes = await fetch(nomUrl.toString(), {
-          signal: controller.signal,
-          headers: {
-            'User-Agent': 'MubaJekApp/1.0 (https://mubajek.id)',
-          },
-        });
-        if (nomRes.ok) {
-          const rows = (await nomRes.json()) as Array<{
-            place_id?: number | string;
-            lat?: string;
-            lon?: string;
-            display_name?: string;
+      const geoRes = await fetch(geoUrl.toString(), { signal: controller.signal });
+      if (!geoRes.ok) {
+        res.json({ places: [] });
+        return;
+      }
+      const geoData = (await geoRes.json()) as {
+        features?: Array<{
+          properties?: {
+            place_id?: string;
             name?: string;
-          }>;
-          const mapped = (rows || [])
-            .map((r) => {
-              const lat = Number(r.lat);
-              const lng = Number(r.lon);
-              if (!isWithinIndonesia(lat, lng)) return null;
-              const fullAddress = (r.display_name || r.name || searchQuery).trim();
-              const shortName = (r.name || fullAddress.split(',')[0] || fullAddress).trim();
-              const distFromUserKm = hasBias
-                ? calculateDirectHaversineKm(biasLat, biasLng, lat, lng)
-                : 0;
-              return {
-                placeId: r.place_id ? String(r.place_id) : '',
-                name: shortName,
-                address: fullAddress,
-                lat,
-                lng,
-                distFromUserKm,
-              };
-            })
-            .filter((item): item is NonNullable<typeof item> => item !== null)
-            .sort((a, b) => (hasBias ? a.distFromUserKm - b.distFromUserKm : 0))
-            .slice(0, 6)
-            .map(({ distFromUserKm: _d, ...rest }) => rest);
-          res.json({ places: mapped });
-          return;
-        }
-      } finally {
-        clearTimeout(timer);
-      }
-
-      res.json({ places: [] });
-    } catch {
-      res.status(500).json({ error: 'Gagal mencari lokasi di OpenStreetMap Nominatim.', places: [] });
-    }
-  });
-
-  // Server-side Forward Address Resolution: OpenStreetMap Nominatim (default) or Google Places + Geocoding (only when provider=google)
-  app.post('/api/maps/resolve-address', async (req, res) => {
-    const body = (req.body || {}) as {
-      address?: unknown;
-      cityName?: unknown;
-      biasLat?: unknown;
-      biasLng?: unknown;
-      provider?: unknown;
-    };
-
-    const rawAddress = typeof body.address === 'string' ? body.address.trim() : '';
-    const cityName = typeof body.cityName === 'string' ? body.cityName.trim() : '';
-    const biasLat = Number(body.biasLat);
-    const biasLng = Number(body.biasLng);
-    const hasBias = isWithinIndonesia(biasLat, biasLng);
-    const provider =
-      typeof body.provider === 'string'
-        ? body.provider.trim().toLowerCase()
-        : 'osm';
-
-    if (!rawAddress) {
-      res.status(400).json({ found: false, error: 'Alamat kosong.' });
-      return;
-    }
-
-    // Direct coordinate string support e.g. "-2.8886, 103.8414" — reject outside Indonesia
-    const coordMatch = rawAddress.match(
-      /^(-?\d{1,2}(?:\.\d+)?)\s*,\s*(-?\d{1,3}(?:\.\d+)?)$/
-    );
-    if (coordMatch) {
-      const lat = Number(coordMatch[1]);
-      const lng = Number(coordMatch[2]);
-      if (isWithinIndonesia(lat, lng)) {
-        res.json({
-          found: true,
-          address: rawAddress,
-          lat,
-          lng,
-          source: 'coordinates',
-        });
-        return;
-      }
-      res.status(400).json({
-        found: false,
-        outOfRange: true,
-        error: OUT_OF_RANGE_MESSAGE,
-      });
-      return;
-    }
-
-    let googleQuotaExceeded = false;
-
-    if (provider === 'google') {
-      const apiKey = getServerGoogleMapsKey();
-      if (apiKey) {
-        const placesQuery =
-          cityName && !rawAddress.toLowerCase().includes(cityName.toLowerCase())
-            ? `${rawAddress}, ${cityName}, Indonesia`
-            : rawAddress;
-
-        // 1. Try Google Places API (New) Text Search (ideal for resto/food/merchant + street address queries)
-        {
-          const controller = new AbortController();
-          const timer = setTimeout(() => controller.abort(), 5500);
-          try {
-            const placesBody: Record<string, unknown> = {
-              textQuery: placesQuery,
-              languageCode: 'id',
-              regionCode: 'ID',
-              maxResultCount: 3,
-            };
-            if (hasBias) {
-              placesBody.locationBias = {
-                circle: {
-                  center: { latitude: biasLat, longitude: biasLng },
-                  radius: 50000.0,
-                },
-              };
-            }
-            const pRes = await fetch(
-              'https://places.googleapis.com/v1/places:searchText',
-              {
-                method: 'POST',
-                signal: controller.signal,
-                headers: {
-                  'Content-Type': 'application/json',
-                  'X-Goog-Api-Key': apiKey,
-                  'X-Goog-FieldMask':
-                    'places.displayName,places.formattedAddress,places.location',
-                },
-                body: JSON.stringify(placesBody),
-              }
-            );
-            if (pRes.status === 429) {
-              googleQuotaExceeded = true;
-            } else if (pRes.ok) {
-              const pData = (await pRes.json()) as {
-                places?: Array<{
-                  displayName?: { text?: string };
-                  formattedAddress?: string;
-                  location?: { latitude?: number; longitude?: number };
-                }>;
-              };
-              const validHit = (pData.places || []).find((p) => {
-                const lat = Number(p.location?.latitude);
-                const lng = Number(p.location?.longitude);
-                return isWithinIndonesia(lat, lng);
-              });
-              if (validHit?.location) {
-                const lat = Number(validHit.location.latitude);
-                const lng = Number(validHit.location.longitude);
-                const name = validHit.displayName?.text?.trim() || '';
-                const addr = validHit.formattedAddress?.trim() || '';
-                const combinedAddress =
-                  name && addr
-                    ? addr.toLowerCase().includes(name.toLowerCase())
-                      ? addr
-                      : `${name}, ${addr}`
-                    : addr || name || rawAddress;
-                res.json({
-                  found: true,
-                  address: combinedAddress,
-                  lat,
-                  lng,
-                  source: 'google_places',
-                });
-                return;
-              }
-            }
-          } catch {
-            // Fall through to Google Geocoding REST API
-          } finally {
-            clearTimeout(timer);
-          }
-        }
-
-        // 2. Try Google Geocoding REST API (street addresses & house numbers)
-        {
-          const controller = new AbortController();
-          const timer = setTimeout(() => controller.abort(), 5500);
-          try {
-            const gUrl = new URL(
-              'https://maps.googleapis.com/maps/api/geocode/json'
-            );
-            gUrl.searchParams.set('address', rawAddress);
-            gUrl.searchParams.set('components', 'country:ID');
-            gUrl.searchParams.set('language', 'id');
-            gUrl.searchParams.set('region', 'id');
-            gUrl.searchParams.set('key', apiKey);
-            const gRes = await fetch(gUrl.toString(), {
-              signal: controller.signal,
-            });
-            if (gRes.status === 429) {
-              googleQuotaExceeded = true;
-            } else if (gRes.ok) {
-              const gData = (await gRes.json()) as {
-                status?: string;
-                results?: Array<{
-                  formatted_address?: string;
-                  geometry?: { location?: { lat?: number; lng?: number } };
-                }>;
-              };
-              if (gData.status === 'OVER_QUERY_LIMIT') {
-                googleQuotaExceeded = true;
-              } else if (
-                gData.status === 'OK' &&
-                Array.isArray(gData.results) &&
-                gData.results.length > 0
-              ) {
-                const validHit = gData.results.find((r) => {
-                  const lat = Number(r.geometry?.location?.lat);
-                  const lng = Number(r.geometry?.location?.lng);
-                  return isWithinIndonesia(lat, lng);
-                });
-                if (validHit?.geometry?.location) {
-                  const lat = Number(validHit.geometry.location.lat);
-                  const lng = Number(validHit.geometry.location.lng);
-                  res.json({
-                    found: true,
-                    address: (validHit.formatted_address || rawAddress).trim(),
-                    lat,
-                    lng,
-                    source: 'google_geocoding',
-                  });
-                  return;
-                }
-              }
-            }
-          } catch {
-            // Graceful fallback to Nominatim below
-          } finally {
-            clearTimeout(timer);
-          }
-        }
-      }
-    }
-
-    const tryNominatim = async (
-      q: string
-    ): Promise<{ address: string; lat: number; lng: number } | null> => {
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 5500);
-      try {
-        const nomUrl = new URL('https://nominatim.openstreetmap.org/search');
-        nomUrl.searchParams.set('format', 'json');
-        nomUrl.searchParams.set('limit', '8');
-        nomUrl.searchParams.set('countrycodes', 'id');
-        nomUrl.searchParams.set('accept-language', 'id');
-        nomUrl.searchParams.set('q', q);
-        if (hasBias) {
-          nomUrl.searchParams.set('viewbox', build50KmViewbox(biasLat, biasLng));
-        }
-        const nomRes = await fetch(nomUrl.toString(), {
-          signal: controller.signal,
-          headers: {
-            'User-Agent': 'MubaJekApp/1.0 (https://mubajek.id)',
-          },
-        });
-        if (!nomRes.ok) return null;
-        const rows = (await nomRes.json()) as Array<{
-          lat?: string;
-          lon?: string;
-          display_name?: string;
-        }>;
-        const validIndonesiaHits = (rows || [])
-          .map((hit) => {
-            const lat = Number(hit?.lat);
-            const lng = Number(hit?.lon);
-            if (!isWithinIndonesia(lat, lng)) return null;
-            return {
-              address: hit?.display_name || q,
-              lat,
-              lng,
-              distKm: hasBias
-                ? calculateDirectHaversineKm(biasLat, biasLng, lat, lng)
-                : 0,
-            };
-          })
-          .filter((item): item is NonNullable<typeof item> => item !== null)
-          .sort((a, b) => (hasBias ? a.distKm - b.distKm : 0));
-
-        if (validIndonesiaHits.length > 0) {
-          const best = validIndonesiaHits[0];
-          return {
-            address: best.address,
-            lat: best.lat,
-            lng: best.lng,
+            formatted?: string;
+            lat?: number;
+            lon?: number;
           };
-        }
-        return null;
-      } catch {
-        return null;
-      } finally {
-        clearTimeout(timer);
-      }
-    };
-
-    const simplifyIndonesianAddress = (text: string): string => {
-      return text
-        .replace(/\b(rt|rw|no|blok|gg|gang|rumah|kost|toko|warung|kios|depan|samping|dekat|seberang)\b\.?\s*[a-z0-9/-]*/gi, ' ')
-        .replace(/\s+/g, ' ')
-        .replace(/^[\s,.-]+|[\s,.-]+$/g, '')
-        .trim();
-    };
-
-    const rawWithIndonesia = rawAddress.toLowerCase().includes('indonesia')
-      ? rawAddress
-      : `${rawAddress}, Indonesia`;
-    const cityScopedQuery =
-      cityName && !rawAddress.toLowerCase().includes(cityName.toLowerCase())
-        ? `${rawAddress}, ${cityName}, Indonesia`
-        : rawWithIndonesia;
-
-    const primaryQuery = hasBias
-      ? rawWithIndonesia
-      : cityName
-        ? cityScopedQuery
-        : rawWithIndonesia;
-
-    try {
-      const nomDirect = await tryNominatim(primaryQuery);
-      if (nomDirect) {
-        res.json({
-          found: true,
-          address: nomDirect.address,
-          lat: nomDirect.lat,
-          lng: nomDirect.lng,
-          source: 'openstreetmap_nominatim',
-          ...(googleQuotaExceeded ? { quotaExceeded: true } : {}),
-        });
-        return;
-      }
-
-      if (primaryQuery !== rawWithIndonesia) {
-        const nomRaw = await tryNominatim(rawWithIndonesia);
-        if (nomRaw) {
-          res.json({
-            found: true,
-            address: nomRaw.address,
-            lat: nomRaw.lat,
-            lng: nomRaw.lng,
-            source: 'openstreetmap_nominatim',
-            ...(googleQuotaExceeded ? { quotaExceeded: true } : {}),
-          });
-          return;
-        }
-      }
-
-      const simplified = simplifyIndonesianAddress(rawAddress);
-      if (simplified && simplified.toLowerCase() !== rawAddress.toLowerCase()) {
-        const simplifiedQuery = hasBias
-          ? `${simplified}, Indonesia`
-          : cityName && !simplified.toLowerCase().includes(cityName.toLowerCase())
-            ? `${simplified}, ${cityName}, Indonesia`
-            : `${simplified}, Indonesia`;
-        const nomSimplified = await tryNominatim(simplifiedQuery);
-        if (nomSimplified) {
-          res.json({
-            found: true,
-            address: nomSimplified.address,
-            lat: nomSimplified.lat,
-            lng: nomSimplified.lng,
-            source: 'openstreetmap_nominatim',
-            ...(googleQuotaExceeded ? { quotaExceeded: true } : {}),
-          });
-          return;
-        }
-      }
-
-      res.json({
-        found: false,
-        ...(googleQuotaExceeded ? { quotaExceeded: true } : {}),
-      });
+        }>;
+      };
+      const places = (geoData.features || [])
+        .map((f) => {
+          const p = f.properties;
+          const lat = Number(p?.lat);
+          const lng = Number(p?.lon);
+          if (!isWithinIndonesia(lat, lng)) return null;
+          const address = (p?.formatted || p?.name || rawQuery).trim();
+          const name = (p?.name || address.split(',')[0] || address).trim();
+          return {
+            placeId: String(p?.place_id || `${lat},${lng}`),
+            name,
+            address,
+            lat,
+            lng,
+          };
+        })
+        .filter((item): item is NonNullable<typeof item> => item !== null);
+      res.json({ places });
     } catch {
-      res
-        .status(500)
-        .json({ found: false, error: 'Gagal mencari koordinat di peta.' });
+      res.json({ places: [] });
+    } finally {
+      clearTimeout(timer);
     }
   });
 
-  // Server-side Automatic Route Distance Measurement (OpenStreetMap OSRM + Haversine fallback, Pengaman Nasional Indonesia)
-  app.post('/api/maps/measure-distance', async (req, res) => {
+  app.post('/api/geoapify/route', async (req, res) => {
     const body = (req.body || {}) as {
       pickupLat?: unknown;
       pickupLng?: unknown;
       destLat?: unknown;
       destLng?: unknown;
+      waypoints?: Array<{ lat?: unknown; lng?: unknown }>;
     };
 
-    const pickupLat = Number(body.pickupLat);
-    const pickupLng = Number(body.pickupLng);
-    const destLat = Number(body.destLat);
-    const destLng = Number(body.destLng);
+    const rawWaypoints = Array.isArray(body.waypoints) && body.waypoints.length >= 2
+      ? body.waypoints
+          .map((w) => ({ lat: Number(w?.lat), lng: Number(w?.lng) }))
+          .filter((w) => Number.isFinite(w.lat) && Number.isFinite(w.lng))
+      : [
+          { lat: Number(body.pickupLat), lng: Number(body.pickupLng) },
+          { lat: Number(body.destLat), lng: Number(body.destLng) },
+        ];
 
     if (
-      !Number.isFinite(pickupLat) ||
-      !Number.isFinite(pickupLng) ||
-      !Number.isFinite(destLat) ||
-      !Number.isFinite(destLng) ||
-      pickupLat < -90 ||
-      pickupLat > 90 ||
-      pickupLng < -180 ||
-      pickupLng > 180 ||
-      destLat < -90 ||
-      destLat > 90 ||
-      destLng < -180 ||
-      destLng > 180
+      rawWaypoints.length < 2 ||
+      rawWaypoints.some(
+        (w) =>
+          !Number.isFinite(w.lat) ||
+          !Number.isFinite(w.lng) ||
+          w.lat < -90 ||
+          w.lat > 90 ||
+          w.lng < -180 ||
+          w.lng > 180
+      )
     ) {
       res.status(400).json({ error: 'Koordinat titik jemput dan tujuan tidak valid.' });
       return;
     }
 
-    if (!isWithinIndonesia(pickupLat, pickupLng) || !isWithinIndonesia(destLat, destLng)) {
+    if (rawWaypoints.some((w) => !isWithinIndonesia(w.lat, w.lng))) {
       res.json({
         outOfRange: true,
         reason: OUT_OF_RANGE_MESSAGE,
         distanceKm: null,
         durationSeconds: null,
-        measurementSource: 'haversine_gps',
+        measurementSource: 'geoapify_routing',
+        polyline: [],
       });
       return;
     }
 
-    let distanceKm = calculateServerHaversineKm(
-      pickupLat,
-      pickupLng,
-      destLat,
-      destLng
-    );
-    let durationSeconds: number | null = null;
-    let measurementSource: 'osrm_openstreetmap' | 'haversine_gps' =
-      'haversine_gps';
+    const apiKey = getServerGeoapifyKey();
+    if (!apiKey) {
+      res.status(503).json({
+        missingApiKey: true,
+        error: 'GEOAPIFY_API_KEY belum dikonfigurasi di server.',
+      });
+      return;
+    }
 
+    const waypointsParam = rawWaypoints.map((w) => `${w.lat},${w.lng}`).join('|');
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 7000);
     try {
-      const osrmUrl = `https://router.project-osrm.org/route/v1/driving/${pickupLng},${pickupLat};${destLng},${destLat}?overview=false`;
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 5500);
-      try {
-        const osrmRes = await fetch(osrmUrl, {
-          signal: controller.signal,
-          headers: {
-            'User-Agent': 'MubaJekApp/1.0 (https://mubajek.id)',
-          },
+      const routeUrl = new URL('https://api.geoapify.com/v1/routing');
+      routeUrl.searchParams.set('waypoints', waypointsParam);
+      routeUrl.searchParams.set('mode', 'motorcycle');
+      routeUrl.searchParams.set('apiKey', apiKey);
+
+      const routeRes = await fetch(routeUrl.toString(), { signal: controller.signal });
+      if (!routeRes.ok) {
+        res.status(502).json({
+          error: 'Gagal menghitung rute jalan dari Geoapify.',
         });
-        if (osrmRes.ok) {
-          const osrmData = (await osrmRes.json()) as {
-            code?: string;
-            routes?: Array<{ distance?: number; duration?: number }>;
-          };
-          const meters = osrmData.routes?.[0]?.distance;
-          const rawDuration = osrmData.routes?.[0]?.duration;
-          if (
-            osrmData.code === 'Ok' &&
-            typeof meters === 'number' &&
-            Number.isFinite(meters) &&
-            meters > 0
-          ) {
-            distanceKm = Math.max(
-              0.1,
-              Math.round((meters / 1000) * 10) / 10
-            );
-            durationSeconds =
-              typeof rawDuration === 'number' && Number.isFinite(rawDuration) && rawDuration >= 0
-                ? Math.round(rawDuration)
-                : null;
-            measurementSource = 'osrm_openstreetmap';
-          }
-        }
-      } finally {
-        clearTimeout(timer);
+        return;
       }
-    } catch {
-      // Fallback to Haversine GPS distance cleanly if OSRM is unreachable or times out
-    }
 
-    if (
-      distanceKm > MAX_NATIONAL_DISTANCE_KM ||
-      (durationSeconds !== null && durationSeconds > MAX_NATIONAL_DURATION_SECONDS)
-    ) {
+      const routeData = (await routeRes.json()) as {
+        features?: Array<{
+          geometry?: { type?: string; coordinates?: unknown };
+          properties?: {
+            distance?: number;
+            time?: number;
+            waypoints?: Array<{ location?: [number, number] }>;
+          };
+        }>;
+      };
+
+      const feature = routeData.features?.[0];
+      const meters = Number(feature?.properties?.distance);
+      const rawDuration = Number(feature?.properties?.time);
+      if (!Number.isFinite(meters) || meters < 0) {
+        res.status(422).json({
+          error: 'Rute jalan Geoapify tidak tersedia untuk titik ini.',
+        });
+        return;
+      }
+
+      const distanceKm = Math.max(
+        0.1,
+        Math.round((meters / 1000) * 10) / 10
+      );
+      const durationSeconds =
+        Number.isFinite(rawDuration) && rawDuration >= 0
+          ? Math.round(rawDuration)
+          : null;
+
+      if (
+        distanceKm > MAX_NATIONAL_DISTANCE_KM ||
+        (durationSeconds !== null && durationSeconds > MAX_NATIONAL_DURATION_SECONDS)
+      ) {
+        res.json({
+          outOfRange: true,
+          reason: OUT_OF_RANGE_MESSAGE,
+          distanceKm,
+          durationSeconds,
+          measurementSource: 'geoapify_routing',
+          polyline: [],
+        });
+        return;
+      }
+
+      const fareAmount = calculateServerFare(distanceKm);
+      if (!isServerFareWithinCap(distanceKm, fareAmount)) {
+        res.status(400).json({
+          outOfRange: true,
+          fareError: true,
+          reason: 'Hitungan ongkos melebihi batas maksimal jarak.',
+          distanceKm,
+          durationSeconds,
+          measurementSource: 'geoapify_routing',
+          polyline: [],
+        });
+        return;
+      }
+
+      const serviceFeeAmount = calculateServerServiceFee(distanceKm);
+      const firstWp = rawWaypoints[0];
+      const lastWp = rawWaypoints[rawWaypoints.length - 1];
+      const snappedWaypoints = (feature?.properties?.waypoints || []).map((wp) =>
+        Array.isArray(wp?.location) && wp.location.length >= 2
+          ? { lat: Number(wp.location[1]), lng: Number(wp.location[0]) }
+          : null
+      );
+
+      const distanceProof = crypto
+        .createHmac('sha256', SHARE_SECRET)
+        .update(
+          `${firstWp.lat.toFixed(5)}|${firstWp.lng.toFixed(5)}|${lastWp.lat.toFixed(5)}|${lastWp.lng.toFixed(5)}|${distanceKm}|${fareAmount}|${serviceFeeAmount}`
+        )
+        .digest('hex')
+        .slice(0, 32);
+
       res.json({
-        outOfRange: true,
-        reason: OUT_OF_RANGE_MESSAGE,
+        outOfRange: false,
         distanceKm,
         durationSeconds,
-        measurementSource,
+        measurementSource: 'geoapify_routing',
+        fareAmount,
+        serviceFeeAmount,
+        distanceProof,
+        snappedPickup: snappedWaypoints[0] || firstWp,
+        snappedDest: snappedWaypoints[snappedWaypoints.length - 1] || lastWp,
+        polyline: extractGeoapifyPolyline(feature?.geometry),
       });
-      return;
-    }
-
-    const fareAmount = calculateServerFare(distanceKm);
-    if (!isServerFareWithinCap(distanceKm, fareAmount)) {
-      res.status(400).json({
-        outOfRange: true,
-        fareError: true,
-        reason: 'Hitungan ongkos melebihi batas maksimal jarak.',
-        distanceKm,
-        durationSeconds,
-        measurementSource,
+    } catch {
+      res.status(502).json({
+        error: 'Koneksi ke layanan rute Geoapify bermasalah.',
       });
-      return;
+    } finally {
+      clearTimeout(timer);
     }
-
-    const serviceFeeAmount = calculateServerServiceFee(distanceKm);
-    const distanceProof = crypto
-      .createHmac('sha256', SHARE_SECRET)
-      .update(
-        `${pickupLat.toFixed(5)}|${pickupLng.toFixed(5)}|${destLat.toFixed(5)}|${destLng.toFixed(5)}|${distanceKm}|${fareAmount}|${serviceFeeAmount}`
-      )
-      .digest('hex')
-      .slice(0, 32);
-
-    res.json({
-      outOfRange: false,
-      distanceKm,
-      durationSeconds,
-      measurementSource,
-      fareAmount,
-      serviceFeeAmount,
-      distanceProof,
-    });
   });
 
   // Strict Digit-by-Digit DANA & REK. BRI Photo Verification using Server-Side Gemini Vision

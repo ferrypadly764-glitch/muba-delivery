@@ -1283,5 +1283,107 @@ service cloud.firestore {
         );
       allow delete: if isSuperAdmin() && isValidId(recordId);
     }
+
+    // =========================================================================
+    // RULES TAMBAHAN VIDEO CALL (VC) DRIVER - CUSTOMER (PALING BAWAH)
+    // =========================================================================
+    function isOrderVcParticipant(orderId) {
+      let orderPath = /databases/$(database)/documents/orders/$(orderId);
+      return isSignedIn()
+        && isValidId(orderId)
+        && exists(orderPath)
+        && (
+          get(orderPath).data.customerUid == request.auth.uid
+          || get(orderPath).data.driverUid == request.auth.uid
+          || get(orderPath).data.driverId == request.auth.uid
+          || isAdmin()
+        );
+    }
+
+    function isValidVcSessionDoc(data, sessionId, orderId) {
+      return data.keys().hasAll(['vcCallId', 'orderId', 'callerId', 'receiverId', 'restartCount', 'updatedAt'])
+        && data.keys().hasOnly([
+          'vcCallId', 'orderId', 'callerId', 'receiverId',
+          'offer', 'answer', 'restartCount', 'createdAtMs', 'updatedAt'
+        ])
+        && isValidId(data.vcCallId)
+        && data.vcCallId == sessionId
+        && isValidId(data.orderId)
+        && data.orderId == orderId
+        && isValidId(data.callerId)
+        && isValidId(data.receiverId)
+        && data.restartCount is number
+        && data.restartCount >= 0
+        && data.restartCount <= 20
+        && (!('createdAtMs' in data) || (data.createdAtMs is number && data.createdAtMs >= 0))
+        && (!('offer' in data) || (
+          data.offer is map
+          && data.offer.keys().hasAll(['type', 'sdp'])
+          && data.offer.keys().hasOnly(['type', 'sdp', 'restartCount', 'updatedAtMs'])
+          && data.offer.type == 'offer'
+          && isValidNonEmptyStr(data.offer.sdp, 32000)
+        ))
+        && (!('answer' in data) || (
+          data.answer is map
+          && data.answer.keys().hasAll(['type', 'sdp'])
+          && data.answer.keys().hasOnly(['type', 'sdp', 'restartCount', 'updatedAtMs'])
+          && data.answer.type == 'answer'
+          && isValidNonEmptyStr(data.answer.sdp, 32000)
+        ))
+        && data.updatedAt == request.time;
+    }
+
+    function isValidVcCandidateDoc(data, candidateId) {
+      return data.keys().hasAll(['id', 'fromUid', 'role', 'candidate', 'restartCount', 'createdAtMs'])
+        && data.keys().hasOnly(['id', 'fromUid', 'role', 'candidate', 'restartCount', 'createdAtMs'])
+        && isValidId(data.id)
+        && data.id == candidateId
+        && isValidId(data.fromUid)
+        && (data.role == 'caller' || data.role == 'receiver')
+        && data.restartCount is number
+        && data.restartCount >= 0
+        && data.restartCount <= 20
+        && data.createdAtMs is number
+        && data.createdAtMs >= 0
+        && data.candidate is map
+        && data.candidate.keys().hasOnly(['candidate', 'sdpMid', 'sdpMLineIndex', 'usernameFragment'])
+        && isValidOptionalStr(data.candidate.candidate, 4096);
+    }
+
+    match /orders/{orderId}/vcSessions/{sessionId} {
+      allow get, list: if isSignedIn()
+        && isValidId(orderId)
+        && isOrderVcParticipant(orderId);
+      allow create: if isSignedIn()
+        && isValidId(orderId)
+        && isValidId(sessionId)
+        && isValidVcSessionDoc(incoming(), sessionId, orderId)
+        && isOrderVcParticipant(orderId);
+      allow update: if isSignedIn()
+        && isValidId(orderId)
+        && isValidId(sessionId)
+        && isValidVcSessionDoc(incoming(), sessionId, orderId)
+        && incoming().vcCallId == existing().vcCallId
+        && incoming().orderId == existing().orderId
+        && incoming().callerId == existing().callerId
+        && incoming().receiverId == existing().receiverId
+        && isOrderVcParticipant(orderId);
+      allow delete: if false;
+
+      match /candidates/{candidateId} {
+        allow get, list: if isSignedIn()
+          && isValidId(orderId)
+          && isValidId(sessionId)
+          && isOrderVcParticipant(orderId);
+        allow create: if isSignedIn()
+          && isValidId(orderId)
+          && isValidId(sessionId)
+          && isValidId(candidateId)
+          && isValidVcCandidateDoc(incoming(), candidateId)
+          && incoming().fromUid == request.auth.uid
+          && isOrderVcParticipant(orderId);
+        allow update, delete: if false;
+      }
+    }
   }
 }

@@ -8,7 +8,6 @@ import {
   CheckCircle2,
   Clock,
   Compass,
-  ExternalLink,
   History,
   Inbox,
   KeyRound,
@@ -25,6 +24,7 @@ import {
   Route,
   Save,
   User,
+  Video,
   Volume2,
   VolumeX,
   X,
@@ -37,9 +37,6 @@ import {
 import { uploadToCloudinary } from '../utils/cloudinary';
 import {
   AppConfig,
-  buildDriverNavigateToPickupUrl,
-  buildDriverRouteToPickupAndDestUrl,
-  buildGoogleMapsSearchUrl,
   calculateHaversineDistanceMeters,
   DRIVER_TURN_TIMEOUT_MS,
   DriverMitraPackageDefinition,
@@ -76,6 +73,10 @@ import { DriverSafetyBook } from './DriverSafetyBook';
 import { isSafeImageSrc, MubaJekLogo } from './MubaJekLogo';
 import { PWAInstallButton } from './PWAInstallButton';
 import {
+  OrderVideoCallModal,
+  OutgoingVideoCallRequest,
+} from './OrderVideoCallModal';
+import {
   FIRESTORE_SAVE_TIMEOUT_MS,
   formatFirestoreSaveError,
   withFirestoreTimeout,
@@ -94,7 +95,6 @@ interface DriverPageProps {
   driverGpsLastSyncedAt: string | null;
   currentDriverUid: string;
   onlineDrivers: OnlineDriverPresence[];
-  mapsApiKey?: string;
   isDriverOnline: boolean;
   driverOnlineLoaded: boolean;
   driverOnlineBusy: boolean;
@@ -179,6 +179,9 @@ export function DriverPage({
 }: DriverPageProps) {
   const [filter, setFilter] = useState<DriverFilter>('all');
   const [routeModalOrder, setRouteModalOrder] = useState<Order | null>(null);
+  const [driverFullMapOpen, setDriverFullMapOpen] = useState<boolean>(false);
+  const [outgoingVcRequest, setOutgoingVcRequest] =
+    useState<OutgoingVideoCallRequest | null>(null);
   const [goOrderModalOpen, setGoOrderModalOpen] = useState<boolean>(false);
   const [soundEnabled, setSoundEnabled] = useState<boolean>(true);
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
@@ -894,32 +897,17 @@ export function DriverPage({
               {patokanAlert.headline}
             </p>
             <div className="flex flex-wrap items-center gap-2 pt-0.5">
-              <a
-                href={buildGoogleMapsSearchUrl(
-                  patokanAlert.mapTargetAddress,
-                  patokanAlert.mapTargetCoords
-                )}
-                target="_blank"
-                rel="noopener noreferrer"
+              <button
+                type="button"
+                onClick={() => {
+                  setRouteModalOrder(patokanAlert.order);
+                  setPatokanAlert(null);
+                }}
                 className="px-3 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-[11px] font-extrabold inline-flex items-center gap-1 shadow-xs"
               >
                 <MapPin className="w-3 h-3" />
-                <span>LIHAT DI PETA</span>
-                <ExternalLink className="w-3 h-3" />
-              </a>
-              {(patokanAlert.order.pickupCoords ||
-                patokanAlert.order.destinationCoords) && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    setRouteModalOrder(patokanAlert.order);
-                    setPatokanAlert(null);
-                  }}
-                  className="px-3 py-1.5 rounded-lg bg-white hover:bg-amber-50 border border-amber-400 text-amber-950 text-[11px] font-extrabold"
-                >
-                  Buka Peta Rute
-                </button>
-              )}
+                <span>LIHAT DI PETA (OSM LIVE)</span>
+              </button>
             </div>
           </div>
           <button
@@ -1108,7 +1096,7 @@ export function DriverPage({
               <div className="space-y-0.5">
                 <p className="font-extrabold">
                   {driverCoords
-                    ? 'GPS Driver Aktif (Rumus Haversine · Radius Maks 80 KM)'
+                    ? 'GPS Driver Aktif (Live Real-Time OpenStreetMap)'
                     : 'GPS Driver Wajib Dinyalakan!'}
                 </p>
                 {gpsError ? (
@@ -1118,7 +1106,7 @@ export function DriverPage({
                     Koordinat Live: {driverCoords.lat.toFixed(5)},{' '}
                     {driverCoords.lng.toFixed(5)}
                     {isDriverOnline
-                      ? ` · Update ke Firebase tiap 10 detik${
+                      ? ` · Sinkron real-time ke Firebase${
                           driverGpsLastSyncedAt
                             ? ` (Terakhir ${formatTimeWib(driverGpsLastSyncedAt)} WIB)`
                             : ''
@@ -1129,26 +1117,37 @@ export function DriverPage({
                   </p>
                 ) : (
                   <p className="text-[11px] text-rose-800">
-                    Nyalakan GPS HP Anda sebelum GO ONLINE agar jarak order terdekat terhitung realtime.
+                    Aktifkan GPS di HP Anda agar peta bisa melacak &amp; order terdekat tampil otomatis.
                   </p>
                 )}
               </div>
             </div>
 
-            <button
-              type="button"
-              onClick={onRequestGps}
-              className={`min-h-[38px] px-3.5 py-1.5 rounded-xl font-bold text-xs inline-flex items-center justify-center gap-1.5 shrink-0 transition-colors ${
-                driverCoords
-                  ? 'bg-emerald-50 hover:bg-emerald-100 text-emerald-900 border border-emerald-300'
-                  : 'bg-rose-700 hover:bg-rose-800 text-white shadow-xs'
-              }`}
-            >
-              <Compass className="w-3.5 h-3.5" />
-              <span>
-                {driverCoords ? 'Perbarui GPS' : 'Nyalakan / Deteksi GPS'}
-              </span>
-            </button>
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => setDriverFullMapOpen(true)}
+                className="min-h-[38px] px-3.5 py-1.5 rounded-xl bg-teal-700 hover:bg-teal-800 text-white font-extrabold text-xs inline-flex items-center justify-center gap-1.5 shadow-xs transition-colors"
+              >
+                <MapIcon className="w-3.5 h-3.5" />
+                <span>Peta GPS Live (Full Layar OSM)</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={onRequestGps}
+                className={`min-h-[38px] px-3.5 py-1.5 rounded-xl font-bold text-xs inline-flex items-center justify-center gap-1.5 transition-colors ${
+                  driverCoords
+                    ? 'bg-emerald-50 hover:bg-emerald-100 text-emerald-900 border border-emerald-300'
+                    : 'bg-rose-700 hover:bg-rose-800 text-white shadow-xs'
+                }`}
+              >
+                <Compass className="w-3.5 h-3.5" />
+                <span>
+                  {driverCoords ? 'Perbarui GPS' : 'Aktifkan GPS'}
+                </span>
+              </button>
+            </div>
           </div>
         </div>
       </section>
@@ -1380,7 +1379,7 @@ export function DriverPage({
                 Dashboard Orderan Driver {config.appName}
               </h1>
               <p className="text-xs sm:text-sm text-slate-600 mt-1">
-                Seluruh Indonesia · Navigasi rute Google Maps &amp; terima order BIKE realtime via Firebase
+                Seluruh Indonesia · Peta GPS OpenStreetMap Real-Time &amp; terima order BIKE realtime via Firebase
               </p>
               {isDriverSignedIn && (driverName || driverPhone) && (
                 <p className="text-xs font-bold text-teal-900 bg-teal-50 border border-teal-200 rounded-lg px-2.5 py-1 mt-2 inline-flex flex-wrap items-center gap-1.5">
@@ -1672,20 +1671,6 @@ export function DriverPage({
               turnExpired ||
               !priorityOnline;
 
-            const fullRouteUrl = buildDriverRouteToPickupAndDestUrl({
-              driverCoords,
-              pickupAddress: order.pickupAddress,
-              pickupCoords: order.pickupCoords,
-              destinationAddress: order.destinationAddress,
-              destinationCoords: order.destinationCoords,
-            });
-
-            const navPickupUrl = buildDriverNavigateToPickupUrl({
-              driverCoords,
-              pickupAddress: order.pickupAddress,
-              pickupCoords: order.pickupCoords,
-            });
-
             return (
               <article
                 key={order.id}
@@ -1861,7 +1846,7 @@ export function DriverPage({
                     )}
                   </div>
 
-                  {/* Order Location Details + Lihat Lokasi di Google Maps Links */}
+                  {/* Order Location Details */}
                   <div className="bg-slate-50 border border-slate-100 rounded-xl p-3.5 space-y-3 text-xs">
                     <div className="flex items-start gap-2.5">
                       <MapPin className="w-4 h-4 text-teal-700 shrink-0 mt-0.5" />
@@ -1870,18 +1855,6 @@ export function DriverPage({
                         <p className="font-semibold text-slate-900">
                           {order.pickupAddress}
                         </p>
-                        <a
-                          href={buildGoogleMapsSearchUrl(
-                            order.pickupAddress,
-                            order.pickupCoords
-                          )}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="inline-flex items-center gap-1 text-[11px] font-bold text-teal-800 hover:underline"
-                        >
-                          <ExternalLink className="w-3 h-3" />
-                          <span>Lihat Lokasi di Google Maps</span>
-                        </a>
                       </div>
                     </div>
 
@@ -1892,18 +1865,6 @@ export function DriverPage({
                         <p className="font-semibold text-slate-900">
                           {order.destinationAddress}
                         </p>
-                        <a
-                          href={buildGoogleMapsSearchUrl(
-                            order.destinationAddress,
-                            order.destinationCoords
-                          )}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="inline-flex items-center gap-1 text-[11px] font-bold text-teal-800 hover:underline"
-                        >
-                          <ExternalLink className="w-3 h-3" />
-                          <span>Lihat Lokasi di Google Maps</span>
-                        </a>
                       </div>
                     </div>
 
@@ -2071,44 +2032,17 @@ export function DriverPage({
                     </div>
                   </div>
 
-                  {/* Driver Big Google Maps Route & Navigation Buttons */}
+                  {/* Driver Fullscreen OpenStreetMap Live Route & Navigation Button */}
                   {!order.isOpenDispatchOnly && (
                     <div className="space-y-2">
-                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                        <a
-                          href={fullRouteUrl}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="min-h-[48px] px-4 py-2.5 rounded-xl bg-teal-700 hover:bg-teal-800 text-white font-extrabold text-xs flex items-center justify-center gap-2 shadow-xs transition-colors text-center"
-                        >
-                          <Route className="w-4 h-4 shrink-0" />
-                          <span>Buka Rute di Google Maps</span>
-                          <ExternalLink className="w-3.5 h-3.5 shrink-0" />
-                        </a>
-
-                        <a
-                          href={navPickupUrl}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="min-h-[48px] px-4 py-2.5 rounded-xl bg-teal-50 hover:bg-teal-100 text-teal-900 border-2 border-teal-700 font-extrabold text-xs flex items-center justify-center gap-2 transition-colors text-center"
-                        >
-                          <Navigation className="w-4 h-4 text-teal-700 shrink-0" />
-                          <span>Navigasi ke Lokasi Jemput</span>
-                        </a>
-                      </div>
-
-                      {(order.pickupCoords ||
-                        order.destinationCoords ||
-                        driverCoords) && (
-                        <button
-                          type="button"
-                          onClick={() => setRouteModalOrder(order)}
-                          className="w-full min-h-[40px] px-3 py-2 rounded-xl bg-white hover:bg-slate-50 border border-slate-200 text-slate-700 text-xs font-bold inline-flex items-center justify-center gap-1.5 transition-colors"
-                        >
-                          <MapIcon className="w-3.5 h-3.5 text-teal-700" />
-                          <span>Lihat Peta Rute (OpenStreetMap &amp; GPS)</span>
-                        </button>
-                      )}
+                      <button
+                        type="button"
+                        onClick={() => setRouteModalOrder(order)}
+                        className="w-full min-h-[48px] px-4 py-2.5 rounded-xl bg-teal-700 hover:bg-teal-800 text-white font-extrabold text-xs sm:text-sm inline-flex items-center justify-center gap-2 shadow-xs transition-colors"
+                      >
+                        <Route className="w-4 h-4 shrink-0" />
+                        <span>Buka Peta GPS Live &amp; Rute (Full Layar OSM)</span>
+                      </button>
                     </div>
                   )}
 
@@ -2196,6 +2130,19 @@ export function DriverPage({
                         <span>{isBusy ? 'Memproses...' : 'Terima Order'}</span>
                       </button>
                     </div>
+                  )}
+
+                  {isActive && !order.isOpenDispatchOnly && order.customerUid && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setOutgoingVcRequest({ order, nonce: Date.now() })
+                      }
+                      className="w-full min-h-[46px] px-4 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 active:scale-[0.99] text-white font-extrabold text-sm flex items-center justify-center gap-2 transition-all shadow-xs"
+                    >
+                      <Video className="w-4 h-4 shrink-0" />
+                      <span>Video Call Customer</span>
+                    </button>
                   )}
 
                   {isActive && (
@@ -2473,11 +2420,43 @@ export function DriverPage({
         </div>
       )}
 
-      {/* In-App Driver Route Preview Modal (OpenStreetMap & GPS) */}
-      <DriverRouteMapModal
-        order={routeModalOrder}
-        driverCoords={driverCoords}
-        onClose={() => setRouteModalOrder(null)}
+      {/* In-App Fullscreen Real-Time Driver OpenStreetMap GPS Map */}
+      {(() => {
+        const focusedOrder = routeModalOrder || activeOrders[0] || null;
+        return (
+          <DriverRouteMapModal
+            isOpen={Boolean(routeModalOrder) || driverFullMapOpen}
+            role="driver"
+            order={focusedOrder}
+            driverCoords={driverCoords}
+            customerCoords={
+              focusedOrder?.customerCoords || focusedOrder?.pickupCoords || null
+            }
+            localGpsCoords={driverCoords}
+            gpsError={gpsError}
+            onRequestGps={onRequestGps}
+            onClose={() => {
+              setRouteModalOrder(null);
+              setDriverFullMapOpen(false);
+            }}
+          />
+        );
+      })()}
+
+      {/* Video Call Driver - Customer (WebRTC STUN+TURN + Firestore Signaling) */}
+      <OrderVideoCallModal
+        orders={orders}
+        localUid={currentDriverUid}
+        localRole="driver"
+        localPhotoFallback={
+          driverProfile?.selfiePhotoUrl ||
+          userProfile?.selfiePhotoUrl ||
+          userProfile?.photoUrl ||
+          firebaseUser?.photoURL ||
+          ''
+        }
+        outgoingRequest={outgoingVcRequest}
+        onClearOutgoingRequest={() => setOutgoingVcRequest(null)}
       />
     </div>
   );

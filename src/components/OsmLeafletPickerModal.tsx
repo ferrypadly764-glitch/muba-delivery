@@ -1,25 +1,29 @@
-import { FormEvent, lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
+import { FormEvent, useCallback, useEffect, useRef, useState } from 'react';
 import L from 'leaflet';
 import {
   Bookmark,
   CheckCircle2,
   Compass,
   Loader2,
+  Lock,
   MapPin,
+  Minus,
+  Plus,
   Search,
   Trash2,
   X,
 } from 'lucide-react';
 import {
-  calculateHaversineDistanceKm,
-  INDONESIA_BOUNDS,
+  reverseGeocodeGeoapify,
+  searchPlacesGeoapify,
+  snapPointToRoad,
+} from '../services/geoapifyService';
+import {
   isWithinIndonesia,
   LatLngPoint,
-  MapProviderChoice,
   OUT_OF_RANGE_MESSAGE,
   SavedCustomerLocation,
   SekayuLandmark,
-  ServiceType,
 } from '../types/order';
 import {
   FIRESTORE_SAVE_TIMEOUT_MS,
@@ -27,14 +31,9 @@ import {
   withFirestoreTimeout,
 } from '../utils/firestoreWriteGuard';
 
-const LazyGoogleMapsBackupView = lazy(() => import('./GoogleMapsBackupView'));
-
 interface OsmLeafletPickerModalProps {
   isOpen: boolean;
   mode: 'pickup' | 'destination';
-  serviceType?: ServiceType;
-  activeMapProvider?: MapProviderChoice;
-  onChangeMapProvider?: (provider: MapProviderChoice) => void;
   cityName: string;
   initialAddress: string;
   initialCoords?: LatLngPoint;
@@ -58,7 +57,7 @@ interface OsmLeafletPickerModalProps {
 function createSelectedPinIcon(): L.DivIcon {
   return L.divIcon({
     className: 'mubajek-leaflet-pin',
-    html: `<div style="display:flex;flex-direction:column;align-items:center;transform:translate(-50%,-100%);">
+    html: `<div style="display:flex;flex-direction:column;align-items:center;transform:translate(-50%,-100%);pointer-events:none;">
       <div style="width:32px;height:32px;border-radius:9999px;background:#0f766e;border:3px solid #ffffff;box-shadow:0 4px 12px rgba(15,23,42,0.35);display:flex;align-items:center;justify-content:center;">
         <div style="width:10px;height:10px;border-radius:9999px;background:#ffffff;"></div>
       </div>
@@ -81,9 +80,6 @@ function createLandmarkPinIcon(): L.DivIcon {
 export function OsmLeafletPickerModal({
   isOpen,
   mode,
-  serviceType = 'BIKE',
-  activeMapProvider: controlledProvider,
-  onChangeMapProvider,
   cityName,
   initialAddress,
   initialCoords,
@@ -97,16 +93,6 @@ export function OsmLeafletPickerModal({
   onDeleteSavedLocation,
   onRequireSignIn,
 }: OsmLeafletPickerModalProps) {
-  const [internalProvider, setInternalProvider] =
-    useState<MapProviderChoice>('osm');
-  const activeMapProvider = controlledProvider ?? internalProvider;
-  const setMapProvider = (provider: MapProviderChoice) => {
-    if (onChangeMapProvider) {
-      onChangeMapProvider(provider);
-    } else {
-      setInternalProvider(provider);
-    }
-  };
   const validUserCoords =
     userCoords && isWithinIndonesia(userCoords.lat, userCoords.lng)
       ? userCoords
@@ -139,6 +125,7 @@ export function OsmLeafletPickerModal({
     }>
   >([]);
   const [searching, setSearching] = useState<boolean>(false);
+  const [snappingBusy, setSnappingBusy] = useState<boolean>(false);
   const [gpsBusy, setGpsBusy] = useState<boolean>(false);
   const [savingLocation, setSavingLocation] = useState<boolean>(false);
   const [saveFeedback, setSaveFeedback] = useState<string>('');
@@ -173,14 +160,18 @@ export function OsmLeafletPickerModal({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isOpen, mode]);
 
-  // Initialize Leaflet fullscreen OpenStreetMap map when modal opens in OSM mode
+  // Initialize fullscreen OpenStreetMap Leaflet map — pins locked (draggable: false)
   useEffect(() => {
-    if (!isOpen || activeMapProvider !== 'osm' || !mapContainerRef.current) return;
+    if (!isOpen || !mapContainerRef.current) return;
 
     const map = L.map(mapContainerRef.current, {
       center: [selectedCoords.lat, selectedCoords.lng],
       zoom: 15,
-      zoomControl: true,
+      zoomControl: false,
+      touchZoom: true,
+      dragging: true,
+      scrollWheelZoom: true,
+      doubleClickZoom: true,
       attributionControl: true,
     });
 
@@ -198,53 +189,67 @@ export function OsmLeafletPickerModal({
         icon: createLandmarkPinIcon(),
         title: lm.name,
       });
-      m.on('click', () => {
-        const pt = { lat: lm.lat, lng: lm.lng };
-        setSelectedCoords(pt);
-        setSelectedAddress(lm.name);
-        setSearchQuery(lm.name);
-        setBoundsError('');
-        map.panTo([lm.lat, lm.lng]);
+      m.on('click', async () => {
+        setSnappingBusy(true);
+        try {
+          const snapped = await snapPointToRoad({ lat: lm.lat, lng: lm.lng });
+          const pt = { lat: snapped.lat, lng: snapped.lng };
+          setSelectedCoords(pt);
+          setSelectedAddress(lm.name);
+          setSearchQuery(lm.name);
+          setBoundsError('');
+          map.panTo([pt.lat, pt.lng]);
+        } finally {
+          setSnappingBusy(false);
+        }
       });
       m.addTo(landmarkGroup);
     });
 
+    // Pin otomatis terkunci (tidak bisa digeser manual)
     const marker = L.marker([selectedCoords.lat, selectedCoords.lng], {
       icon: createSelectedPinIcon(),
-      draggable: true,
+      draggable: false,
     }).addTo(map);
     selectedMarkerRef.current = marker;
 
-    marker.on('dragend', () => {
-      const pos = marker.getLatLng();
-      if (!isWithinIndonesia(pos.lat, pos.lng)) {
-        setBoundsError(OUT_OF_RANGE_MESSAGE);
-        return;
-      }
-      setBoundsError('');
-      const coordLabel = `${pos.lat.toFixed(5)}, ${pos.lng.toFixed(5)}`;
-      setSelectedCoords({ lat: pos.lat, lng: pos.lng });
-      setSelectedAddress(coordLabel);
-      setSearchQuery(coordLabel);
-    });
-
-    // Tapping anywhere on the map immediately fills coordinates & triggers automatic KM calculation and closes the popup
-    map.on('click', (ev: L.LeafletMouseEvent) => {
+    // Tapping anywhere on OSM immediately snaps to road via Geoapify, locks pin, & closes
+    map.on('click', async (ev: L.LeafletMouseEvent) => {
       const lat = ev.latlng.lat;
       const lng = ev.latlng.lng;
       if (!isWithinIndonesia(lat, lng)) {
         setBoundsError(OUT_OF_RANGE_MESSAGE);
         return;
       }
-      const pickedCoords: LatLngPoint = { lat, lng };
-      const coordLabel = `${lat.toFixed(5)}, ${lng.toFixed(5)}`;
-      setBoundsError('');
-      setSelectedCoords(pickedCoords);
-      setSelectedAddress(coordLabel);
-      marker.setLatLng([lat, lng]);
 
-      onSelectLocationRef.current(coordLabel, pickedCoords);
-      onCloseRef.current();
+      setBoundsError('');
+      setSnappingBusy(true);
+      try {
+        const snapped = await snapPointToRoad({ lat, lng });
+        const snappedPt: LatLngPoint = { lat: snapped.lat, lng: snapped.lng };
+        marker.setLatLng([snappedPt.lat, snappedPt.lng]);
+        setSelectedCoords(snappedPt);
+
+        let label =
+          snapped.roadName && snapped.roadName.trim()
+            ? snapped.roadName.trim()
+            : `${snappedPt.lat.toFixed(5)}, ${snappedPt.lng.toFixed(5)}`;
+        try {
+          const rev = await reverseGeocodeGeoapify(snappedPt);
+          if (!rev.outOfRange && rev.address) {
+            label = rev.address;
+          }
+        } catch {
+          // Keep road name or coordinates cleanly
+        }
+
+        setSelectedAddress(label);
+        setSearchQuery(label);
+        onSelectLocationRef.current(label, snappedPt);
+        onCloseRef.current();
+      } finally {
+        setSnappingBusy(false);
+      }
     });
 
     mapInstanceRef.current = map;
@@ -261,31 +266,33 @@ export function OsmLeafletPickerModal({
       landmarkLayerRef.current = null;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isOpen, activeMapProvider]);
+  }, [isOpen]);
 
   // Keep Leaflet marker synced when selectedCoords changes via search / GPS / chip
   useEffect(() => {
-    if (!isOpen || activeMapProvider !== 'osm') return;
+    if (!isOpen) return;
     const map = mapInstanceRef.current;
     const marker = selectedMarkerRef.current;
     if (marker) {
       marker.setLatLng([selectedCoords.lat, selectedCoords.lng]);
     }
     if (map) {
-      map.setView([selectedCoords.lat, selectedCoords.lng], Math.max(map.getZoom(), 15));
+      map.setView(
+        [selectedCoords.lat, selectedCoords.lng],
+        Math.max(map.getZoom(), 15)
+      );
     }
-  }, [isOpen, activeMapProvider, selectedCoords]);
+  }, [isOpen, selectedCoords]);
 
-  // Nominatim search across Indonesia biased to 50 KM around user GPS (OSM mode only)
+  // Geoapify optional search suggestions across Indonesia (never blocks or shows "lokasi tidak ditemukan")
   useEffect(() => {
-    if (!isOpen || activeMapProvider !== 'osm') return;
+    if (!isOpen) return;
     const trimmed = searchQuery.trim();
     if (trimmed.length < 3 || trimmed === selectedAddress.trim()) {
       setSuggestions([]);
       return;
     }
 
-    // If user typed raw coordinates directly
     const coordMatch = trimmed.match(
       /^(-?\d{1,2}(?:\.\d+)?)\s*,\s*(-?\d{1,3}(?:\.\d+)?)$/
     );
@@ -298,95 +305,14 @@ export function OsmLeafletPickerModal({
     const timer = window.setTimeout(async () => {
       try {
         setSearching(true);
-        const res = await fetch('/api/maps/search-places', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            query: trimmed,
-            cityName,
-            biasLat: validUserCoords?.lat,
-            biasLng: validUserCoords?.lng,
-          }),
+        const places = await searchPlacesGeoapify({
+          query: trimmed,
+          cityName,
+          biasLat: validUserCoords?.lat,
+          biasLng: validUserCoords?.lng,
         });
         if (!active) return;
-
-        if (res.ok) {
-          const data = (await res.json()) as {
-            places?: Array<{
-              placeId: string;
-              name: string;
-              address: string;
-              lat: number;
-              lng: number;
-            }>;
-          };
-          const filtered = (data.places || []).filter((p) =>
-            isWithinIndonesia(p.lat, p.lng)
-          );
-          if (filtered.length > 0) {
-            setSuggestions(filtered);
-            return;
-          }
-        }
-
-        // Direct Nominatim fallback
-        const nomUrl = new URL('https://nominatim.openstreetmap.org/search');
-        nomUrl.searchParams.set('format', 'json');
-        nomUrl.searchParams.set('limit', '6');
-        nomUrl.searchParams.set('countrycodes', 'id');
-        nomUrl.searchParams.set('accept-language', 'id');
-        nomUrl.searchParams.set(
-          'q',
-          trimmed.toLowerCase().includes('indonesia')
-            ? trimmed
-            : `${trimmed}, Indonesia`
-        );
-        if (validUserCoords) {
-          const dLat = 50 / 111.32;
-          const dLng =
-            50 /
-            (111.32 *
-              Math.max(0.2, Math.cos((validUserCoords.lat * Math.PI) / 180)));
-          nomUrl.searchParams.set(
-            'viewbox',
-            `${Math.max(INDONESIA_BOUNDS.minLng, validUserCoords.lng - dLng).toFixed(5)},${Math.min(INDONESIA_BOUNDS.maxLat, validUserCoords.lat + dLat).toFixed(5)},${Math.min(INDONESIA_BOUNDS.maxLng, validUserCoords.lng + dLng).toFixed(5)},${Math.max(INDONESIA_BOUNDS.minLat, validUserCoords.lat - dLat).toFixed(5)}`
-          );
-        }
-        const nomRes = await fetch(nomUrl.toString());
-        if (!active) return;
-        if (nomRes.ok) {
-          const rows = (await nomRes.json()) as Array<{
-            place_id?: string | number;
-            name?: string;
-            display_name?: string;
-            lat?: string;
-            lon?: string;
-          }>;
-          const mapped = (rows || [])
-            .map((r) => {
-              const lat = Number(r.lat);
-              const lng = Number(r.lon);
-              if (!isWithinIndonesia(lat, lng)) return null;
-              const address = (r.display_name || r.name || trimmed).trim();
-              const dist = validUserCoords
-                ? calculateHaversineDistanceKm(validUserCoords, { lat, lng })
-                : 0;
-              return {
-                placeId: String(r.place_id || address),
-                name: (r.name || address.split(',')[0] || address).trim(),
-                address,
-                lat,
-                lng,
-                dist,
-              };
-            })
-            .filter((v): v is NonNullable<typeof v> => v !== null)
-            .sort((a, b) => (validUserCoords ? a.dist - b.dist : 0))
-            .map(({ dist: _d, ...rest }) => rest);
-          setSuggestions(mapped);
-        } else {
-          setSuggestions([]);
-        }
+        setSuggestions(places);
       } catch {
         if (active) setSuggestions([]);
       } finally {
@@ -401,22 +327,30 @@ export function OsmLeafletPickerModal({
   }, [isOpen, searchQuery, selectedAddress, cityName, validUserCoords]);
 
   const applySelectedPoint = useCallback(
-    (coords: LatLngPoint, label?: string) => {
+    async (coords: LatLngPoint, label?: string) => {
       if (!isWithinIndonesia(coords.lat, coords.lng)) {
         setBoundsError(OUT_OF_RANGE_MESSAGE);
         return;
       }
-      const nextLabel =
-        (label || '').trim() ||
-        `${coords.lat.toFixed(5)}, ${coords.lng.toFixed(5)}`;
       setBoundsError('');
       setSaveFeedback('');
-      setSelectedCoords(coords);
-      setSelectedAddress(nextLabel);
-      setSearchQuery(nextLabel);
       setSuggestions([]);
-      if (mapInstanceRef.current) {
-        mapInstanceRef.current.setView([coords.lat, coords.lng], 16);
+      setSnappingBusy(true);
+      try {
+        const snapped = await snapPointToRoad(coords);
+        const finalPt: LatLngPoint = { lat: snapped.lat, lng: snapped.lng };
+        const nextLabel =
+          (label || '').trim() ||
+          (snapped.roadName || '').trim() ||
+          `${finalPt.lat.toFixed(5)}, ${finalPt.lng.toFixed(5)}`;
+        setSelectedCoords(finalPt);
+        setSelectedAddress(nextLabel);
+        setSearchQuery(nextLabel);
+        if (mapInstanceRef.current) {
+          mapInstanceRef.current.setView([finalPt.lat, finalPt.lng], 16);
+        }
+      } finally {
+        setSnappingBusy(false);
       }
     },
     []
@@ -429,12 +363,12 @@ export function OsmLeafletPickerModal({
     setSaveFeedback('');
     if (!navigator.geolocation) {
       if (validUserCoords) {
-        applySelectedPoint(
+        void applySelectedPoint(
           validUserCoords,
           `${validUserCoords.lat.toFixed(5)}, ${validUserCoords.lng.toFixed(5)}`
         );
       } else {
-        setBoundsError('Browser atau HP ini tidak mendukung GPS.');
+        setBoundsError('Aktifkan GPS di HP Anda agar peta bisa melacak.');
       }
       return;
     }
@@ -442,42 +376,35 @@ export function OsmLeafletPickerModal({
     setGpsBusy(true);
     navigator.geolocation.getCurrentPosition(
       async (pos) => {
-        const coords: LatLngPoint = {
+        const rawCoords: LatLngPoint = {
           lat: pos.coords.latitude,
           lng: pos.coords.longitude,
         };
-        if (!isWithinIndonesia(coords.lat, coords.lng)) {
+        if (!isWithinIndonesia(rawCoords.lat, rawCoords.lng)) {
           setGpsBusy(false);
           setBoundsError(OUT_OF_RANGE_MESSAGE);
           return;
         }
-        const coordText = `${coords.lat.toFixed(5)}, ${coords.lng.toFixed(5)}`;
-        applySelectedPoint(coords, coordText);
-
         try {
-          const providerParam =
-            activeMapProvider === 'Google' ? 'google' : 'osm';
-          const res = await fetch(
-            `/api/maps/reverse-geocode?lat=${encodeURIComponent(coords.lat)}&lng=${encodeURIComponent(coords.lng)}&provider=${providerParam}`
-          );
-          const data = (await res.json().catch(() => ({}))) as {
-            address?: string;
-            outOfRange?: boolean;
-            quotaExceeded?: boolean;
-          };
-          if (data.quotaExceeded && activeMapProvider === 'Google') {
-            window.dispatchEvent(
-              new CustomEvent('gmp-quota-exceeded', {
-                detail: { message: 'Kuota Google Geocoding tercapai.' },
-              })
-            );
-          }
-          if (!data.outOfRange && data.address && data.address.trim()) {
-            setSelectedAddress(data.address.trim());
-            setSearchQuery(data.address.trim());
+          const snapped = await snapPointToRoad(rawCoords);
+          const snappedPt: LatLngPoint = { lat: snapped.lat, lng: snapped.lng };
+          const rev = await reverseGeocodeGeoapify(snappedPt);
+          const label =
+            !rev.outOfRange && rev.address
+              ? rev.address
+              : snapped.roadName ||
+                `${snappedPt.lat.toFixed(5)}, ${snappedPt.lng.toFixed(5)}`;
+          setSelectedCoords(snappedPt);
+          setSelectedAddress(label);
+          setSearchQuery(label);
+          if (mapInstanceRef.current) {
+            mapInstanceRef.current.setView([snappedPt.lat, snappedPt.lng], 16);
           }
         } catch {
-          // Keep exact GPS coordinate text when offline / unmapped
+          const coordText = `${rawCoords.lat.toFixed(5)}, ${rawCoords.lng.toFixed(5)}`;
+          setSelectedCoords(rawCoords);
+          setSelectedAddress(coordText);
+          setSearchQuery(coordText);
         } finally {
           setGpsBusy(false);
         }
@@ -485,13 +412,13 @@ export function OsmLeafletPickerModal({
       () => {
         setGpsBusy(false);
         if (validUserCoords) {
-          applySelectedPoint(
+          void applySelectedPoint(
             validUserCoords,
             `${validUserCoords.lat.toFixed(5)}, ${validUserCoords.lng.toFixed(5)}`
           );
         } else {
           setBoundsError(
-            'Izin GPS belum aktif. Nyalakan lokasi HP Anda lalu coba lagi.'
+            'Aktifkan GPS di HP Anda agar peta bisa melacak, atau ketuk langsung di peta OpenStreetMap.'
           );
         }
       },
@@ -514,7 +441,8 @@ export function OsmLeafletPickerModal({
       selectedAddress.trim() ||
       searchQuery.trim() ||
       `${selectedCoords.lat.toFixed(5)}, ${selectedCoords.lng.toFixed(5)}`;
-    const shortLabel = cleanAddress.split(',')[0].slice(0, 48) || 'Lokasi Tersimpan';
+    const shortLabel =
+      cleanAddress.split(',')[0].slice(0, 48) || 'Lokasi Tersimpan';
 
     setSavingLocation(true);
     setSaveFeedback('');
@@ -538,23 +466,31 @@ export function OsmLeafletPickerModal({
     }
   };
 
-  const handleConfirmButton = (e: FormEvent) => {
+  const handleConfirmButton = async (e: FormEvent) => {
     e.preventDefault();
     if (!isWithinIndonesia(selectedCoords.lat, selectedCoords.lng)) {
       setBoundsError(OUT_OF_RANGE_MESSAGE);
       return;
     }
-    const finalAddress =
-      selectedAddress.trim() ||
-      searchQuery.trim() ||
-      `${selectedCoords.lat.toFixed(5)}, ${selectedCoords.lng.toFixed(5)}`;
-    onSelectLocation(finalAddress, selectedCoords);
-    onClose();
+    setSnappingBusy(true);
+    try {
+      const snapped = await snapPointToRoad(selectedCoords);
+      const finalPt: LatLngPoint = { lat: snapped.lat, lng: snapped.lng };
+      const finalAddress =
+        selectedAddress.trim() ||
+        searchQuery.trim() ||
+        snapped.roadName ||
+        `${finalPt.lat.toFixed(5)}, ${finalPt.lng.toFixed(5)}`;
+      onSelectLocation(finalAddress, finalPt);
+      onClose();
+    } finally {
+      setSnappingBusy(false);
+    }
   };
 
   return (
     <div
-      className="fixed inset-0 z-[100] bg-white flex flex-col"
+      className="fixed inset-0 z-[100] w-screen h-[100dvh] bg-white flex flex-col overflow-hidden"
       role="dialog"
       aria-modal="true"
       aria-labelledby="osm-picker-title"
@@ -564,16 +500,17 @@ export function OsmLeafletPickerModal({
         <div className="min-w-0">
           <h2
             id="osm-picker-title"
-            className="text-base sm:text-lg font-extrabold text-slate-900 truncate"
+            className="text-base sm:text-lg font-extrabold text-slate-900 truncate flex items-center gap-1.5"
           >
-            {mode === 'pickup'
-              ? 'Pilih Titik Jemput di Peta'
-              : 'Pilih Titik Tujuan di Peta'}
+            <Lock className="w-4 h-4 text-teal-700 shrink-0" />
+            <span>
+              {mode === 'pickup'
+                ? 'Pilih Titik Jemput di OpenStreetMap'
+                : 'Pilih Titik Tujuan di OpenStreetMap'}
+            </span>
           </h2>
           <p className="text-xs text-teal-800 font-semibold truncate">
-            {activeMapProvider === 'osm'
-              ? 'Ketuk langsung di peta OpenStreetMap untuk langsung isi koordinat & hitung KM otomatis'
-              : 'Mode peta cadangan Google Maps aktif · Ketuk peta untuk langsung isi koordinat & hitung KM otomatis'}
+            Ketuk langsung di peta OpenStreetMap · Otomatis menempel ke jalan (Geoapify) &amp; hitung KM
           </p>
         </div>
         <button
@@ -588,49 +525,47 @@ export function OsmLeafletPickerModal({
 
       {/* Search + Quick Saved Locations Bar */}
       <div className="px-4 py-2.5 border-b border-slate-200 bg-slate-50 space-y-2 shrink-0">
-        {activeMapProvider === 'osm' && (
-          <div className="relative">
-            <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
-            <input
-              type="text"
-              value={searchQuery}
-              onChange={(e) => {
-                setSearchQuery(e.target.value);
-                setSelectedAddress(e.target.value);
-                setBoundsError('');
-              }}
-              placeholder="Cari jalan, toko, desa, atau tempat di seluruh Indonesia..."
-              className="w-full min-h-[42px] pl-10 pr-24 py-2 bg-white border border-slate-300 focus:border-teal-600 focus:outline-none rounded-xl text-sm text-slate-900"
-            />
-            {searching && (
-              <span className="absolute right-3 top-1/2 -translate-y-1/2 text-[11px] text-teal-700 font-bold">
-                Mencari...
-              </span>
-            )}
+        <div className="relative">
+          <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+          <input
+            type="text"
+            value={searchQuery}
+            onChange={(e) => {
+              setSearchQuery(e.target.value);
+              setSelectedAddress(e.target.value);
+              setBoundsError('');
+            }}
+            placeholder="Cari jalan/tempat (opsional) atau ketuk langsung di peta..."
+            className="w-full min-h-[42px] pl-10 pr-24 py-2 bg-white border border-slate-300 focus:border-teal-600 focus:outline-none rounded-xl text-sm text-slate-900"
+          />
+          {searching && (
+            <span className="absolute right-3 top-1/2 -translate-y-1/2 text-[11px] text-teal-700 font-bold">
+              Mencari...
+            </span>
+          )}
 
-            {suggestions.length > 0 && (
-              <ul className="absolute left-0 right-0 top-full mt-1 z-[500] bg-white border border-slate-200 rounded-xl shadow-xl max-h-52 overflow-y-auto divide-y divide-slate-100">
-                {suggestions.map((place, idx) => (
-                  <li key={`${place.placeId}-${idx}`}>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        applySelectedPoint(
-                          { lat: place.lat, lng: place.lng },
-                          place.address
-                        )
-                      }
-                      className="w-full text-left px-3.5 py-2.5 hover:bg-teal-50 text-xs text-slate-800 flex items-start gap-2"
-                    >
-                      <MapPin className="w-4 h-4 text-teal-700 shrink-0 mt-0.5" />
-                      <span>{place.address}</span>
-                    </button>
-                  </li>
-                ))}
-              </ul>
-            )}
-          </div>
-        )}
+          {suggestions.length > 0 && (
+            <ul className="absolute left-0 right-0 top-full mt-1 z-[500] bg-white border border-slate-200 rounded-xl shadow-xl max-h-52 overflow-y-auto divide-y divide-slate-100">
+              {suggestions.map((place, idx) => (
+                <li key={`${place.placeId}-${idx}`}>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void applySelectedPoint(
+                        { lat: place.lat, lng: place.lng },
+                        place.address
+                      )
+                    }
+                    className="w-full text-left px-3.5 py-2.5 hover:bg-teal-50 text-xs text-slate-800 flex items-start gap-2"
+                  >
+                    <MapPin className="w-4 h-4 text-teal-700 shrink-0 mt-0.5" />
+                    <span>{place.address}</span>
+                  </button>
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
 
         <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5">
           <button
@@ -655,7 +590,10 @@ export function OsmLeafletPickerModal({
               <button
                 type="button"
                 onClick={() =>
-                  applySelectedPoint({ lat: loc.lat, lng: loc.lng }, loc.address)
+                  void applySelectedPoint(
+                    { lat: loc.lat, lng: loc.lng },
+                    loc.address
+                  )
                 }
                 className="px-2.5 py-1 text-xs font-bold text-emerald-900 hover:text-emerald-700 whitespace-nowrap"
               >
@@ -681,7 +619,7 @@ export function OsmLeafletPickerModal({
               key={lm.name}
               type="button"
               onClick={() =>
-                applySelectedPoint({ lat: lm.lat, lng: lm.lng }, lm.name)
+                void applySelectedPoint({ lat: lm.lat, lng: lm.lng }, lm.name)
               }
               className="px-2.5 py-1 rounded-lg bg-white border border-slate-200 hover:border-teal-500 text-xs font-semibold text-slate-700 whitespace-nowrap shrink-0"
             >
@@ -691,110 +629,30 @@ export function OsmLeafletPickerModal({
         </div>
       </div>
 
-      {/* Fullscreen Interactive Dual Map (OpenStreetMap Primary + Lazy Google Maps Backup) */}
+      {/* Fullscreen Interactive OpenStreetMap */}
       <div className="relative flex-1 min-h-[260px] w-full bg-slate-100">
-        {activeMapProvider === 'osm' ? (
-          <div ref={mapContainerRef} className="w-full h-full z-0" />
-        ) : (
-          <Suspense
-            fallback={
-              <div className="w-full h-full flex flex-col items-center justify-center gap-2 bg-slate-50 text-teal-800">
-                <Loader2 className="w-6 h-6 animate-spin" />
-                <span className="text-xs font-bold">
-                  Memuat peta cadangan Google Maps...
-                </span>
-              </div>
-            }
-          >
-            <LazyGoogleMapsBackupView
-              center={selectedCoords}
-              zoom={15}
-              selectedCoords={selectedCoords}
-              draggableSelected
-              userCoords={validUserCoords}
-              enablePlacesSearch
-              searchPlaceholder={
-                mode === 'pickup'
-                  ? serviceType === 'DELIVERY'
-                    ? 'Cari alamat ambil paket di Google Maps...'
-                    : 'Cari alamat titik jemput di Google Maps...'
-                  : serviceType === 'DELIVERY'
-                    ? 'Cari alamat tujuan paket...'
-                    : 'Cari alamat titik tujuan di Google Maps...'
-              }
-              onMapClick={(coords) => {
-                if (!isWithinIndonesia(coords.lat, coords.lng)) {
-                  setBoundsError(OUT_OF_RANGE_MESSAGE);
-                  return;
-                }
-                const coordLabel = `${coords.lat.toFixed(5)}, ${coords.lng.toFixed(5)}`;
-                setBoundsError('');
-                setSelectedCoords(coords);
-                setSelectedAddress(coordLabel);
-                onSelectLocationRef.current(coordLabel, coords);
-                onCloseRef.current();
-              }}
-              onSelectedDragEnd={(coords, label) => {
-                if (!isWithinIndonesia(coords.lat, coords.lng)) {
-                  setBoundsError(OUT_OF_RANGE_MESSAGE);
-                  return;
-                }
-                setBoundsError('');
-                setSelectedCoords(coords);
-                setSelectedAddress(label);
-                setSearchQuery(label);
-                void fetch(
-                  `/api/maps/reverse-geocode?lat=${encodeURIComponent(coords.lat)}&lng=${encodeURIComponent(coords.lng)}&provider=google`
-                )
-                  .then((r) => (r.ok ? r.json() : null))
-                  .then((data: { address?: string; outOfRange?: boolean } | null) => {
-                    const resolved =
-                      data && !data.outOfRange ? data.address?.trim() : '';
-                    if (resolved) {
-                      setSelectedAddress(resolved);
-                      setSearchQuery(resolved);
-                    }
-                  })
-                  .catch(() => {
-                    // Keep coordinate label
-                  });
-              }}
-              onPlacePicked={(coords, address) => {
-                applySelectedPoint(coords, address);
-              }}
-              onFallbackToPrimary={() => setMapProvider('osm')}
-            />
-          </Suspense>
-        )}
+        <div ref={mapContainerRef} className="w-full h-full z-0" />
 
-        {/* Top-Right Corner Dual Map Toggle Button */}
-        <div className="absolute top-3 right-3 z-[470]">
-          {activeMapProvider === 'osm' ? (
-            <button
-              type="button"
-              onClick={() => {
-                setBoundsError('');
-                setMapProvider('Google');
-              }}
-              className="min-h-[38px] px-3.5 py-2 rounded-xl bg-white/95 hover:bg-teal-50 border-2 border-teal-700 text-teal-950 text-xs font-extrabold shadow-lg transition-colors"
-            >
-              Peta kurang akurat ? Ganti ke Google Maps
-            </button>
-          ) : (
-            <button
-              type="button"
-              onClick={() => {
-                setBoundsError('');
-                setMapProvider('osm');
-              }}
-              className="min-h-[38px] px-3.5 py-2 rounded-xl bg-teal-700 hover:bg-teal-800 border-2 border-white text-white text-xs font-extrabold shadow-lg transition-colors"
-            >
-              Balik ke peta utama
-            </button>
-          )}
+        {/* Zoom + / - & Recenter Controls */}
+        <div className="absolute top-3 right-3 z-[450] flex flex-col gap-1.5">
+          <button
+            type="button"
+            onClick={() => mapInstanceRef.current?.zoomIn()}
+            aria-label="Perbesar peta"
+            className="w-10 h-10 rounded-xl bg-white/95 hover:bg-teal-50 border border-slate-300 text-slate-800 flex items-center justify-center shadow-lg"
+          >
+            <Plus className="w-4 h-4" />
+          </button>
+          <button
+            type="button"
+            onClick={() => mapInstanceRef.current?.zoomOut()}
+            aria-label="Perkecil peta"
+            className="w-10 h-10 rounded-xl bg-white/95 hover:bg-teal-50 border border-slate-300 text-slate-800 flex items-center justify-center shadow-lg"
+          >
+            <Minus className="w-4 h-4" />
+          </button>
         </div>
 
-        {/* Floating GPS shortcut on bottom-right of map */}
         <button
           type="button"
           onClick={handleUseMyGps}
@@ -809,8 +667,15 @@ export function OsmLeafletPickerModal({
           <span>Pusatkan GPS</span>
         </button>
 
+        {snappingBusy && (
+          <div className="absolute top-3 left-3 z-[450] bg-white/95 border border-teal-300 text-teal-900 rounded-xl px-3.5 py-2 text-xs font-bold shadow-md inline-flex items-center gap-2">
+            <Loader2 className="w-4 h-4 animate-spin text-teal-700" />
+            <span>Menempelkan titik ke jalan terdekat...</span>
+          </div>
+        )}
+
         {boundsError && (
-          <div className="absolute top-14 left-3 right-3 z-[450] bg-rose-50 border-2 border-rose-300 text-rose-900 rounded-xl px-3.5 py-2.5 text-xs font-bold shadow-md">
+          <div className="absolute top-14 left-3 right-16 z-[450] bg-rose-50 border-2 border-rose-300 text-rose-900 rounded-xl px-3.5 py-2.5 text-xs font-bold shadow-md">
             {boundsError}
           </div>
         )}
@@ -824,7 +689,7 @@ export function OsmLeafletPickerModal({
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 bg-slate-50 border border-slate-200 rounded-xl px-3.5 py-2">
           <div className="min-w-0">
             <p className="text-[11px] font-semibold text-slate-500">
-              Koordinat &amp; Titik Terpilih (Zoom lalu ketuk peta untuk memilih)
+              Pin Otomatis Terkunci ke Jalan (Ketuk peta untuk langsung pilih &amp; kunci)
             </p>
             <p className="text-xs sm:text-sm font-bold text-slate-900 truncate">
               {selectedAddress || searchQuery || `Titik di ${cityName}`}
@@ -864,10 +729,11 @@ export function OsmLeafletPickerModal({
 
           <button
             type="submit"
-            className="flex-1 min-h-[46px] px-5 py-2.5 rounded-xl bg-teal-700 hover:bg-teal-800 text-white text-sm font-extrabold inline-flex items-center justify-center gap-2 shadow-sm"
+            disabled={snappingBusy}
+            className="flex-1 min-h-[46px] px-5 py-2.5 rounded-xl bg-teal-700 hover:bg-teal-800 disabled:opacity-60 text-white text-sm font-extrabold inline-flex items-center justify-center gap-2 shadow-sm"
           >
             <CheckCircle2 className="w-4 h-4" />
-            <span>Pakai Titik Ini &amp; Ukur KM</span>
+            <span>Kunci Titik Ini &amp; Ukur KM</span>
           </button>
         </div>
       </form>

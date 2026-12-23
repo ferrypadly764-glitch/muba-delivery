@@ -1,4 +1,5 @@
 import { ChangeEvent, FormEvent, useEffect, useState } from 'react';
+import { signInAnonymously } from 'firebase/auth';
 import {
   AlertCircle,
   Ban,
@@ -255,6 +256,12 @@ export function AdminPage({
     setDraft(config);
   }, [config]);
 
+  const ensureAdminFirebaseSession = async () => {
+    if (auth.currentUser) return auth.currentUser;
+    const cred = await signInAnonymously(auth);
+    return cred.user;
+  };
+
   useEffect(() => {
     let active = true;
     const loadStatus = async () => {
@@ -262,10 +269,15 @@ export function AdminPage({
       try {
         let firestorePin =
           typeof config.adminPin === 'string' ? config.adminPin.trim() : '';
-        if (!firestorePin && auth.currentUser) {
+        if (!firestorePin) {
           try {
-            const res = await readAdminPinFromFirestore();
-            firestorePin = res.adminPin;
+            if (!auth.currentUser) {
+              await signInAnonymously(auth).catch(() => null);
+            }
+            if (auth.currentUser) {
+              const res = await readAdminPinFromFirestore();
+              firestorePin = res.adminPin;
+            }
           } catch {
             // Fallback handled below
           }
@@ -296,9 +308,7 @@ export function AdminPage({
                 envManaged?: boolean;
               };
               if (active) {
-                setIsConfigured(
-                  Boolean(data.configured) || !auth.currentUser
-                );
+                setIsConfigured(Boolean(data.configured));
                 setIsEnvManaged(false);
               }
               return;
@@ -309,7 +319,7 @@ export function AdminPage({
         }
 
         if (active) {
-          setIsConfigured(!auth.currentUser);
+          setIsConfigured(false);
           setIsEnvManaged(false);
         }
       } finally {
@@ -320,7 +330,7 @@ export function AdminPage({
     return () => {
       active = false;
     };
-  }, [adminToken, config.adminPin, isCloudAdmin]);
+  }, [adminToken, config.adminPin]);
 
   useEffect(() => {
     if (!toast) return;
@@ -355,13 +365,10 @@ export function AdminPage({
 
     setAuthBusy(true);
     try {
-      if (!auth.currentUser && onSignInAdminGoogle) {
-        await onSignInAdminGoogle().catch(() => null);
-      }
-      const activeUser = auth.currentUser;
+      const activeUser = await ensureAdminFirebaseSession().catch(() => null);
       if (!activeUser) {
         setAuthError(
-          'Silakan login akun Google terlebih dahulu untuk menyimpan PIN Admin ke Firestore.'
+          'Gagal menghubungkan sesi Firebase untuk menyimpan PIN Admin ke Firestore.'
         );
         return;
       }
@@ -410,9 +417,7 @@ export function AdminPage({
 
     setAuthBusy(true);
     try {
-      if (!auth.currentUser && onSignInAdminGoogle) {
-        await onSignInAdminGoogle().catch(() => null);
-      }
+      await ensureAdminFirebaseSession().catch(() => null);
 
       let firestorePin =
         typeof config.adminPin === 'string' ? config.adminPin.trim() : '';
@@ -434,7 +439,7 @@ export function AdminPage({
             const parsed = formatFirestoreSaveError(err);
             setAuthError(
               parsed.userMessage ||
-                'Gagal membaca PIN Admin dari Firestore. Pastikan koneksi dan login Google aktif.'
+                'Gagal membaca PIN Admin dari Firestore. Periksa koneksi internet Anda.'
             );
             return;
           }
@@ -503,7 +508,7 @@ export function AdminPage({
         );
       } else {
         setAuthError(
-          'Silakan login akun Google terlebih dahulu untuk membaca PIN Admin dari Firestore.'
+          'Gagal menghubungkan sesi Firebase untuk membaca PIN Admin dari Firestore.'
         );
       }
     } finally {
@@ -587,13 +592,6 @@ export function AdminPage({
 
     setSaveMessage('');
     setSaveError('');
-    if (!isCloudAdmin) {
-      const msg =
-        'Gagal Simpan ke Firestore: permission-denied - Hubungkan akun Google Admin utama terlebih dahulu agar perubahan tersimpan permanen ke Cloud Firestore.';
-      setSaveError(msg);
-      showToast('error', msg);
-      return;
-    }
 
     const cleanedLandmarks = (draft.landmarks || [])
       .map((loc) => ({
@@ -612,13 +610,14 @@ export function AdminPage({
     setSaveError('');
     setSaveMessage('Menyimpan ke Firestore...');
     try {
+      await ensureAdminFirebaseSession();
       const ok = await withFirestoreTimeout(
         Promise.resolve(onSaveConfig(nextDraft)),
         FIRESTORE_SAVE_TIMEOUT_MS
       );
       if (ok === false) {
         const msg =
-          'Gagal Simpan ke Firestore: permission-denied - Pastikan Anda login sebagai Google Admin utama.';
+          'Gagal Simpan ke Firestore: sesi Admin tidak aktif. Buka ulang PIN Admin dan coba lagi.';
         setSaveMessage('');
         setSaveError(msg);
         showToast('error', msg);
@@ -667,13 +666,10 @@ export function AdminPage({
 
     setPinChangeBusy(true);
     try {
-      if (!auth.currentUser && onSignInAdminGoogle) {
-        await onSignInAdminGoogle().catch(() => null);
-      }
-      const activeUser = auth.currentUser;
+      const activeUser = await ensureAdminFirebaseSession().catch(() => null);
       if (!activeUser) {
         const msg =
-          'Hubungkan akun Google terlebih dahulu untuk menyimpan PIN Admin ke Firestore.';
+          'Gagal menghubungkan sesi Firebase untuk menyimpan PIN Admin ke Firestore.';
         setPinChangeErr(msg);
         showToast('error', msg);
         return;
@@ -3153,22 +3149,16 @@ export function AdminPage({
               if (isSaving) return;
               setSaveError('');
               setSaveMessage('');
-              if (!isCloudAdmin) {
-                const msg =
-                  'Hubungkan akun Google Admin utama terlebih dahulu untuk mereset pengaturan di Firestore.';
-                setSaveError(msg);
-                showToast('error', msg);
-                return;
-              }
               setIsSaving(true);
               try {
+                await ensureAdminFirebaseSession();
                 const ok = await withFirestoreTimeout(
                   Promise.resolve(onResetConfig()),
                   FIRESTORE_SAVE_TIMEOUT_MS
                 );
                 if (ok === false) {
                   const msg =
-                    'Gagal mereset: Permission Denied. Pastikan Anda login Google Admin utama.';
+                    'Gagal mereset: sesi Admin tidak aktif. Buka ulang PIN Admin dan coba lagi.';
                   setSaveError(msg);
                   showToast('error', msg);
                   return;

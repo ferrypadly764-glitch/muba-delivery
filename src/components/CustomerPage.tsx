@@ -23,6 +23,7 @@ import {
   Search,
   ShieldAlert,
   User,
+  Video,
   XCircle,
 } from 'lucide-react';
 import {
@@ -31,18 +32,20 @@ import {
   subscribeSavedLocations,
 } from '../services/firestoreSync';
 import {
+  measureGeoapifyRoute,
+  reverseGeocodeGeoapify,
+  searchPlacesGeoapify,
+  snapPointToRoad,
+} from '../services/geoapifyService';
+import {
   ADMIN_REPORT_WHATSAPP_NUMBER,
   AppConfig,
   buildAdminWhatsAppReportUrl,
-  buildGoogleMapsSearchUrl,
   buildNearestPolresMapsUrl,
-  calculateCoordsDistanceKm,
-  calculateHaversineDistanceKm,
   DEFAULT_LOGO_URL,
   DistanceMeasurementSource,
   formatRupiah,
   formatTimeWib,
-  INDONESIA_BOUNDS,
   INDONESIA_CITIES,
   isActiveOrderStatus,
   isHistoryOrderStatus,
@@ -55,6 +58,7 @@ import {
   MapProviderChoice,
   MAX_ROUTE_DISTANCE_KM,
   MAX_ROUTE_DURATION_SECONDS,
+  OnlineDriverPresence,
   Order,
   OrderedFoodItem,
   OUT_OF_RANGE_MESSAGE,
@@ -74,10 +78,14 @@ import {
 } from '../utils/fare';
 import { playCustomerOrderSound } from '../utils/sound';
 import { CustomerInlineDualMap } from './CustomerInlineDualMap';
-import type { GoogleRouteResult } from './GoogleMapsBackupView';
+import { DriverRouteMapModal } from './DriverRouteMapModal';
 import { isSafeImageSrc } from './MubaJekLogo';
 import { OsmLeafletPickerModal } from './OsmLeafletPickerModal';
 import { PWAInstallButton } from './PWAInstallButton';
+import {
+  OrderVideoCallModal,
+  OutgoingVideoCallRequest,
+} from './OrderVideoCallModal';
 
 interface CustomerPageProps {
   config: AppConfig;
@@ -90,7 +98,8 @@ interface CustomerPageProps {
   userCoords: LatLngPoint | null;
   autoPickupAddress: string;
   gpsStatus: string;
-  mapsApiKey?: string;
+  gpsError?: string;
+  onlineDrivers?: OnlineDriverPresence[];
   onRequestGps: () => void;
   onSignInGoogle: () => Promise<unknown>;
   onCreateOrder: (payload: {
@@ -207,6 +216,8 @@ export function CustomerPage({
   userCoords,
   autoPickupAddress,
   gpsStatus,
+  gpsError = '',
+  onlineDrivers = [],
   onRequestGps,
   onSignInGoogle,
   onCreateOrder,
@@ -220,6 +231,8 @@ export function CustomerPage({
   const [serviceType, setServiceType] = useState<ServiceType>('BIKE');
   const [selectedCityId, setSelectedCityId] = useState<string>('sekayu');
   const [customCityName, setCustomCityName] = useState<string>('');
+  const [outgoingVcRequest, setOutgoingVcRequest] =
+    useState<OutgoingVideoCallRequest | null>(null);
 
   const [customerName, setCustomerName] = useState('');
   const [pickupAddress, setPickupAddress] = useState('');
@@ -252,15 +265,23 @@ export function CustomerPage({
   const [routeOutOfRangeMessage, setRouteOutOfRangeMessage] =
     useState<string>('');
   const [distanceSource, setDistanceSource] =
-    useState<DistanceMeasurementSource>('haversine_gps');
+    useState<DistanceMeasurementSource>('geoapify_routing');
   const [distanceProof, setDistanceProof] = useState<string>('');
+  const [routePolyline, setRoutePolyline] = useState<Array<[number, number]>>([]);
+  const [missingApiKeyError, setMissingApiKeyError] = useState<string>('');
   const [measuringDistance, setMeasuringDistance] = useState<boolean>(false);
 
   const [mapPickerMode, setMapPickerMode] = useState<
     'pickup' | 'destination' | null
   >(null);
-  const [activeMapProvider, setActiveMapProvider] =
-    useState<MapProviderChoice>('osm');
+  const [pickupPinLocked, setPickupPinLocked] = useState<boolean>(false);
+  const [destinationPinLocked, setDestinationPinLocked] =
+    useState<boolean>(false);
+  const [fixPickupUsed, setFixPickupUsed] = useState<boolean>(false);
+  const [isFixingPickupOnce, setIsFixingPickupOnce] = useState<boolean>(false);
+  const [liveTrackingOrder, setLiveTrackingOrder] = useState<Order | null>(
+    null
+  );
   const [savedLocations, setSavedLocations] = useState<SavedCustomerLocation[]>(
     []
   );
@@ -349,19 +370,27 @@ export function CustomerPage({
     }
   }, [firebaseUser?.displayName, customerName]);
 
-  // Auto-fill pickup location once when initial phone GPS permission succeeds
+  // Auto-fill pickup location once when initial phone GPS permission succeeds & auto-snap + lock pin
   useEffect(() => {
     if (
       !hasAutoFilledRef.current &&
       userCoords &&
       autoPickupAddress &&
-      !pickupAddress.trim()
+      !pickupAddress.trim() &&
+      !pickupPinLocked
     ) {
       hasAutoFilledRef.current = true;
       setPickupAddress(autoPickupAddress);
+      lastResolvedPickupTextRef.current = autoPickupAddress;
       setPickupCoords(userCoords);
+      setPickupPinLocked(true);
+      void snapPointToRoad(userCoords).then((snapped) => {
+        if (isWithinIndonesia(snapped.lat, snapped.lng)) {
+          setPickupCoords({ lat: snapped.lat, lng: snapped.lng });
+        }
+      });
     }
-  }, [userCoords, autoPickupAddress, pickupAddress]);
+  }, [userCoords, autoPickupAddress, pickupAddress, pickupPinLocked]);
 
   const activeCity =
     INDONESIA_CITIES.find((c) => c.id === selectedCityId) || INDONESIA_CITIES[0];
@@ -815,12 +844,15 @@ export function CustomerPage({
     setCalcFeedback('');
   };
 
-  // Automatic server-side OpenStreetMap OSRM + Haversine route measurement & Pengaman Nasional Indonesia
+  // Automatic single-system Geoapify motorcycle road routing measurement (no OSRM / Haversine / Google double systems)
   useEffect(() => {
     if (!pickupCoords || !destinationCoords) {
       setMeasuringDistance(false);
       setDistanceProof('');
       setRouteDurationSeconds(null);
+      setRoutePolyline([]);
+      setMissingApiKeyError('');
+      setCalcFeedback('');
       const anyOutside =
         (pickupCoords && !isWithinIndonesia(pickupCoords.lat, pickupCoords.lng)) ||
         (destinationCoords &&
@@ -836,89 +868,60 @@ export function CustomerPage({
       setMeasuringDistance(false);
       setDistanceProof('');
       setRouteDurationSeconds(null);
+      setRoutePolyline([]);
       setRouteOutOfRangeMessage(OUT_OF_RANGE_MESSAGE);
       return;
     }
 
     let cancelled = false;
-    const haversineKm = calculateCoordsDistanceKm(pickupCoords, destinationCoords);
-    setRouteDurationSeconds(null);
-    if (haversineKm > MAX_ROUTE_DISTANCE_KM) {
-      setRouteOutOfRangeMessage(OUT_OF_RANGE_MESSAGE);
-      setDistanceProof('');
-    } else {
-      setRouteOutOfRangeMessage('');
-    }
-    applyAutomaticDistanceKm(haversineKm, 'haversine_gps', '', null);
-
-    // When Google Maps backup is active, GoogleRouteController computes distance via Route.computeRoutes()
-    if (activeMapProvider === 'Google') {
-      setMeasuringDistance(true);
-      return () => {
-        cancelled = true;
-      };
-    }
-
     setMeasuringDistance(true);
+    setMissingApiKeyError('');
+    setCalcFeedback('');
 
-    fetch('/api/maps/measure-distance', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        pickupLat: pickupCoords.lat,
-        pickupLng: pickupCoords.lng,
-        destLat: destinationCoords.lat,
-        destLng: destinationCoords.lng,
-      }),
-    })
-      .then((res) => (res.ok ? res.json() : null))
-      .then(
-        (
-          data: {
-            outOfRange?: boolean;
-            fareError?: boolean;
-            reason?: string;
-            distanceKm?: number | null;
-            durationSeconds?: number | null;
-            measurementSource?: DistanceMeasurementSource;
-            distanceProof?: string;
-          } | null
-        ) => {
-          if (cancelled || !data) return;
-          if (
-            data.outOfRange ||
-            data.fareError ||
-            (typeof data.distanceKm === 'number' &&
-              data.distanceKm > MAX_ROUTE_DISTANCE_KM) ||
-            (typeof data.durationSeconds === 'number' &&
-              data.durationSeconds > MAX_ROUTE_DURATION_SECONDS)
-          ) {
-            setRouteOutOfRangeMessage(data.reason || OUT_OF_RANGE_MESSAGE);
-            setDistanceProof('');
-            if (typeof data.distanceKm === 'number') {
-              setCalculatedKm(Math.max(0.1, Math.round(data.distanceKm * 10) / 10));
-            }
-            if (typeof data.durationSeconds === 'number') {
-              setRouteDurationSeconds(data.durationSeconds);
-            }
-            return;
+    measureGeoapifyRoute([pickupCoords, destinationCoords])
+      .then((res) => {
+        if (cancelled) return;
+        if (res.missingApiKey) {
+          setRoutePolyline([]);
+          setDistanceProof('');
+          setMissingApiKeyError(
+            res.error || 'GEOAPIFY_API_KEY belum dikonfigurasi.'
+          );
+          return;
+        }
+        if (
+          res.outOfRange ||
+          (typeof res.distanceKm === 'number' &&
+            res.distanceKm > MAX_ROUTE_DISTANCE_KM) ||
+          (typeof res.durationSeconds === 'number' &&
+            res.durationSeconds > MAX_ROUTE_DURATION_SECONDS)
+        ) {
+          setRouteOutOfRangeMessage(res.error || OUT_OF_RANGE_MESSAGE);
+          setRoutePolyline([]);
+          setDistanceProof('');
+          if (typeof res.distanceKm === 'number') {
+            setCalculatedKm(Math.max(0.1, Math.round(res.distanceKm * 10) / 10));
           }
-          if (typeof data.distanceKm !== 'number') return;
+          if (typeof res.durationSeconds === 'number') {
+            setRouteDurationSeconds(res.durationSeconds);
+          }
+          return;
+        }
+        if (res.error) {
+          setCalcFeedback(res.error);
+          setRoutePolyline([]);
+          return;
+        }
+        if (typeof res.distanceKm === 'number') {
           setRouteOutOfRangeMessage('');
+          setRoutePolyline(res.polyline || []);
           applyAutomaticDistanceKm(
-            data.distanceKm,
-            data.measurementSource === 'osrm_openstreetmap'
-              ? 'osrm_openstreetmap'
-              : data.measurementSource === 'google_distance_matrix'
-                ? 'google_distance_matrix'
-                : 'haversine_gps',
-            data.distanceProof || '',
-            typeof data.durationSeconds === 'number' ? data.durationSeconds : null
+            res.distanceKm,
+            'geoapify_routing',
+            res.distanceProof || `geoapify_routing:${Date.now()}`,
+            res.durationSeconds
           );
         }
-      )
-      .catch(() => {
-        // Keep Haversine GPS distance cleanly on network hiccup
       })
       .finally(() => {
         if (!cancelled) setMeasuringDistance(false);
@@ -928,93 +931,111 @@ export function CustomerPage({
       cancelled = true;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [pickupCoords, destinationCoords, activeMapProvider]);
+  }, [pickupCoords, destinationCoords]);
 
-  const handleUseGpsClick = () => {
-    hasAutoFilledRef.current = false;
-    onRequestGps();
-    if (userCoords && autoPickupAddress) {
-      setPickupAddress(autoPickupAddress);
-      setPickupCoords(userCoords);
+  const lockPickupWithCoords = (coords: LatLngPoint, label: string) => {
+    lastResolvedPickupTextRef.current = label;
+    setPickupAddress(label);
+    setPickupCoords(coords);
+    setPickupGeocodeNotice('');
+    setPickupPinLocked(true);
+    if (isFixingPickupOnce) {
+      setIsFixingPickupOnce(false);
+      setFixPickupUsed(true);
     }
   };
 
-  // Fallback GPS coordinate lock for Pickup or Destination when address is not in OpenStreetMap (BIKE, DELIVERY)
+  const lockDestWithCoords = (coords: LatLngPoint, label: string) => {
+    lastResolvedDestTextRef.current = label;
+    setDestinationAddress(label);
+    setDestinationCoords(coords);
+    setDestGeocodeNotice('');
+    setDestinationPinLocked(true);
+  };
+
+  const handleUseGpsClick = () => {
+    if (pickupPinLocked && !isFixingPickupOnce) {
+      setPickupGeocodeNotice(
+        fixPickupUsed
+          ? 'Pin jemput sudah terkunci permanen untuk order ini.'
+          : 'Pin jemput terkunci. Tekan "Perbaiki Lokasi Saya (1x)" jika ingin ubah 1x.'
+      );
+      return;
+    }
+    onRequestGps();
+    if (userCoords && isWithinIndonesia(userCoords.lat, userCoords.lng)) {
+      void snapPointToRoad(userCoords).then((snapped) => {
+        const pt = { lat: snapped.lat, lng: snapped.lng };
+        const label =
+          autoPickupAddress ||
+          snapped.roadName ||
+          `Titik GPS (${pt.lat.toFixed(5)}, ${pt.lng.toFixed(5)})`;
+        lockPickupWithCoords(pt, label);
+      });
+    }
+  };
+
+  // GPS coordinate lock + Geoapify Snap-to-Road for Pickup or Destination
   const handleApplyPhoneGpsToField = (target: 'pickup' | 'destination') => {
-    const applyCoords = (coords: LatLngPoint) => {
-      if (!isWithinIndonesia(coords.lat, coords.lng)) {
+    if (target === 'pickup' && pickupPinLocked && !isFixingPickupOnce) {
+      setPickupGeocodeNotice(
+        fixPickupUsed
+          ? 'Pin jemput sudah terkunci permanen.'
+          : 'Tekan tombol "Perbaiki Lokasi Saya (1x)" terlebih dahulu untuk mengubah pin jemput 1x.'
+      );
+      return;
+    }
+    if (target === 'destination' && destinationPinLocked) {
+      setDestGeocodeNotice(
+        'Pin tujuan sudah terkunci. Tekan "Ganti Tujuan" jika ingin mengubah titik tujuan.'
+      );
+      return;
+    }
+
+    const applyCoords = async (rawCoords: LatLngPoint) => {
+      if (!isWithinIndonesia(rawCoords.lat, rawCoords.lng)) {
         const setter =
           target === 'pickup' ? setPickupGeocodeNotice : setDestGeocodeNotice;
         setter(OUT_OF_RANGE_MESSAGE);
         return;
       }
-      const coordLabel = `Titik GPS (${coords.lat.toFixed(5)}, ${coords.lng.toFixed(5)})`;
-      const hadExistingAddress =
-        target === 'pickup'
-          ? Boolean(pickupAddress.trim())
-          : Boolean(destinationAddress.trim());
+
+      const snapped = await snapPointToRoad(rawCoords);
+      const coords: LatLngPoint = { lat: snapped.lat, lng: snapped.lng };
+      const coordLabel =
+        snapped.roadName?.trim() ||
+        `Titik GPS (${coords.lat.toFixed(5)}, ${coords.lng.toFixed(5)})`;
 
       if (target === 'pickup') {
-        const nextLabel = pickupAddress.trim() || coordLabel;
-        lastResolvedPickupTextRef.current = nextLabel;
-        setPickupAddress(nextLabel);
-        setPickupCoords(coords);
-        setPickupGeocodeNotice('');
+        lockPickupWithCoords(coords, coordLabel);
       } else {
-        const nextLabel = destinationAddress.trim() || coordLabel;
-        lastResolvedDestTextRef.current = nextLabel;
-        setDestinationAddress(nextLabel);
-        setDestinationCoords(coords);
-        setDestGeocodeNotice('');
+        lockDestWithCoords(coords, coordLabel);
       }
       setFormError('');
 
-      if (!hadExistingAddress) {
-        const providerParam = activeMapProvider === 'Google' ? 'google' : 'osm';
-        void fetch(
-          `/api/maps/reverse-geocode?lat=${encodeURIComponent(coords.lat)}&lng=${encodeURIComponent(coords.lng)}&provider=${providerParam}`
-        )
-          .then((res) => (res.ok ? res.json() : null))
-          .then(
-            (
-              data: {
-                address?: string;
-                outOfRange?: boolean;
-                quotaExceeded?: boolean;
-              } | null
-            ) => {
-              if (data?.quotaExceeded && activeMapProvider === 'Google') {
-                window.dispatchEvent(
-                  new CustomEvent('gmp-quota-exceeded', {
-                    detail: { message: 'Kuota Google Geocoding tercapai.' },
-                  })
-                );
-              }
-              const resolvedText =
-                data && !data.outOfRange ? data.address?.trim() : '';
-              if (!resolvedText) return;
-              if (target === 'pickup') {
-                if (lastResolvedPickupTextRef.current === coordLabel) {
-                  lastResolvedPickupTextRef.current = resolvedText;
-                  setPickupAddress(resolvedText);
-                }
-              } else {
-                if (lastResolvedDestTextRef.current === coordLabel) {
-                  lastResolvedDestTextRef.current = resolvedText;
-                  setDestinationAddress(resolvedText);
-                }
-              }
+      try {
+        const rev = await reverseGeocodeGeoapify(coords);
+        if (!rev.outOfRange && rev.address) {
+          if (target === 'pickup') {
+            if (lastResolvedPickupTextRef.current === coordLabel) {
+              lastResolvedPickupTextRef.current = rev.address;
+              setPickupAddress(rev.address);
             }
-          )
-          .catch(() => {
-            // Keep GPS label cleanly
-          });
+          } else {
+            if (lastResolvedDestTextRef.current === coordLabel) {
+              lastResolvedDestTextRef.current = rev.address;
+              setDestinationAddress(rev.address);
+            }
+          }
+        }
+      } catch {
+        // Keep road name / GPS coordinates cleanly
       }
     };
 
     if (!navigator.geolocation) {
       if (userCoords) {
-        applyCoords(userCoords);
+        void applyCoords(userCoords);
       } else {
         onRequestGps();
       }
@@ -1025,7 +1046,7 @@ export function CustomerPage({
     navigator.geolocation.getCurrentPosition(
       (pos) => {
         setGpsFieldBusy(null);
-        applyCoords({
+        void applyCoords({
           lat: pos.coords.latitude,
           lng: pos.coords.longitude,
         });
@@ -1033,12 +1054,12 @@ export function CustomerPage({
       () => {
         setGpsFieldBusy(null);
         if (userCoords) {
-          applyCoords(userCoords);
+          void applyCoords(userCoords);
         } else {
           const setter =
             target === 'pickup' ? setPickupGeocodeNotice : setDestGeocodeNotice;
           setter(
-            'GPS HP belum aktif. Nyalakan GPS atau pilih titik langsung di peta OpenStreetMap.'
+            'Aktifkan GPS di HP Anda agar peta bisa melacak, atau ketuk langsung di peta OpenStreetMap.'
           );
         }
       },
@@ -1061,7 +1082,6 @@ export function CustomerPage({
       ? pickupResolveInflightRef
       : destResolveInflightRef;
     const setResolving = isPickup ? setResolvingPickup : setResolvingDest;
-    const setCoords = isPickup ? setPickupCoords : setDestinationCoords;
     const setNotice = isPickup ? setPickupGeocodeNotice : setDestGeocodeNotice;
 
     if (!trimmed) {
@@ -1077,7 +1097,7 @@ export function CustomerPage({
       return inflightRef.current;
     }
 
-    // 1. Direct coordinate string support e.g. "-2.8886, 103.8414" (Tolak di luar Indonesia)
+    // 1. Direct coordinate string support e.g. "-2.8886, 103.8414"
     const coordMatch = trimmed.match(
       /^(-?\d{1,2}(?:\.\d+)?)\s*,\s*(-?\d{1,3}(?:\.\d+)?)$/
     );
@@ -1085,13 +1105,15 @@ export function CustomerPage({
       const lat = Number(coordMatch[1]);
       const lng = Number(coordMatch[2]);
       if (isWithinIndonesia(lat, lng)) {
-        const pt = { lat, lng };
-        lastTextRef.current = trimmed;
-        setCoords(pt);
-        setNotice('');
+        const snapped = await snapPointToRoad({ lat, lng });
+        const pt = { lat: snapped.lat, lng: snapped.lng };
+        if (isPickup) {
+          lockPickupWithCoords(pt, trimmed);
+        } else {
+          lockDestWithCoords(pt, trimmed);
+        }
         return pt;
       }
-      setCoords(undefined);
       setNotice(OUT_OF_RANGE_MESSAGE);
       return undefined;
     }
@@ -1101,16 +1123,27 @@ export function CustomerPage({
     const exactLandmark = activeLandmarks.find(
       (loc) => loc.name.toLowerCase() === lower
     );
-    if (exactLandmark && isWithinIndonesia(exactLandmark.lat, exactLandmark.lng)) {
-      const pt = { lat: exactLandmark.lat, lng: exactLandmark.lng };
-      lastTextRef.current = trimmed;
-      setCoords(pt);
-      setNotice('');
+    if (
+      exactLandmark &&
+      isWithinIndonesia(exactLandmark.lat, exactLandmark.lng)
+    ) {
+      const snapped = await snapPointToRoad({
+        lat: exactLandmark.lat,
+        lng: exactLandmark.lng,
+      });
+      const pt = { lat: snapped.lat, lng: snapped.lng };
+      if (isPickup) {
+        lockPickupWithCoords(pt, exactLandmark.name);
+      } else {
+        lockDestWithCoords(pt, exactLandmark.name);
+      }
       return pt;
     }
 
     if (trimmed.length < 3) {
-      setNotice('Ketik minimal 3 huruf agar alamat bisa dicari otomatis.');
+      setNotice(
+        'Ketuk langsung di peta OpenStreetMap untuk langsung mengunci titik ke jalan terdekat.'
+      );
       return undefined;
     }
 
@@ -1120,7 +1153,6 @@ export function CustomerPage({
 
     const runResolve = async (): Promise<LatLngPoint | undefined> => {
       try {
-        // Bias hanya memakai lokasi HP user jika di dalam Indonesia (tanpa kunci Sekayu)
         const biasPoint =
           userCoords && isWithinIndonesia(userCoords.lat, userCoords.lng)
             ? userCoords
@@ -1128,56 +1160,30 @@ export function CustomerPage({
         const explicitCityHint =
           selectedCityId !== 'sekayu' ? resolvedCityName : undefined;
 
-        const res = await fetch('/api/maps/resolve-address', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            address: trimmed,
-            cityName: explicitCityHint,
-            biasLat: biasPoint?.lat,
-            biasLng: biasPoint?.lng,
-            provider: activeMapProvider === 'Google' ? 'google' : 'osm',
-          }),
+        const places = await searchPlacesGeoapify({
+          query: trimmed,
+          cityName: explicitCityHint,
+          biasLat: biasPoint?.lat,
+          biasLng: biasPoint?.lng,
         });
 
-        const data = (await res.json().catch(() => ({}))) as {
-          found?: boolean;
-          outOfRange?: boolean;
-          quotaExceeded?: boolean;
-          error?: string;
-          lat?: number;
-          lng?: number;
-        };
-
-        if (data.quotaExceeded && activeMapProvider === 'Google') {
-          window.dispatchEvent(
-            new CustomEvent('gmp-quota-exceeded', {
-              detail: { message: 'Kuota pencarian Google Maps tercapai.' },
-            })
-          );
-        }
-
-        if (data.outOfRange) {
-          setCoords(undefined);
-          setNotice(OUT_OF_RANGE_MESSAGE);
-          return undefined;
-        }
-
-        if (
-          res.ok &&
-          data.found &&
-          typeof data.lat === 'number' &&
-          typeof data.lng === 'number' &&
-          isWithinIndonesia(data.lat, data.lng)
-        ) {
-          const pt = { lat: data.lat, lng: data.lng };
-          setCoords(pt);
-          setNotice('');
+        const firstHit = places[0];
+        if (firstHit && isWithinIndonesia(firstHit.lat, firstHit.lng)) {
+          const snapped = await snapPointToRoad({
+            lat: firstHit.lat,
+            lng: firstHit.lng,
+          });
+          const pt = { lat: snapped.lat, lng: snapped.lng };
+          if (isPickup) {
+            lockPickupWithCoords(pt, trimmed);
+          } else {
+            lockDestWithCoords(pt, trimmed);
+          }
           setFormError('');
           return pt;
         }
 
-        // 3. Fuzzy landmark match fallback if user picked that city or has no GPS bias
+        // Fallback landmark match
         const fuzzyLandmark =
           lower.length >= 4 && (!biasPoint || selectedCityId !== 'sekayu')
             ? activeLandmarks.find(
@@ -1186,84 +1192,32 @@ export function CustomerPage({
                   lower.includes(loc.name.toLowerCase())
               )
             : undefined;
-        if (fuzzyLandmark && isWithinIndonesia(fuzzyLandmark.lat, fuzzyLandmark.lng)) {
-          const pt = { lat: fuzzyLandmark.lat, lng: fuzzyLandmark.lng };
-          setCoords(pt);
-          setNotice('');
+        if (
+          fuzzyLandmark &&
+          isWithinIndonesia(fuzzyLandmark.lat, fuzzyLandmark.lng)
+        ) {
+          const snapped = await snapPointToRoad({
+            lat: fuzzyLandmark.lat,
+            lng: fuzzyLandmark.lng,
+          });
+          const pt = { lat: snapped.lat, lng: snapped.lng };
+          if (isPickup) {
+            lockPickupWithCoords(pt, fuzzyLandmark.name);
+          } else {
+            lockDestWithCoords(pt, fuzzyLandmark.name);
+          }
           setFormError('');
           return pt;
         }
 
-        // 4. Client-side OpenStreetMap Nominatim direct fallback (countrycodes=id + 50 KM viewbox + nearest sort)
-        try {
-          const fullQuery =
-            explicitCityHint && !lower.includes(explicitCityHint.toLowerCase())
-              ? `${trimmed}, ${explicitCityHint}, Indonesia`
-              : lower.includes('indonesia')
-                ? trimmed
-                : `${trimmed}, Indonesia`;
-          const nomUrl = new URL('https://nominatim.openstreetmap.org/search');
-          nomUrl.searchParams.set('format', 'json');
-          nomUrl.searchParams.set('limit', '8');
-          nomUrl.searchParams.set('countrycodes', 'id');
-          nomUrl.searchParams.set('accept-language', 'id');
-          nomUrl.searchParams.set('q', fullQuery);
-          if (biasPoint) {
-            const dLat = 50 / 111.32;
-            const dLng =
-              50 / (111.32 * Math.max(0.2, Math.cos((biasPoint.lat * Math.PI) / 180)));
-            const minLng = Math.max(INDONESIA_BOUNDS.minLng, biasPoint.lng - dLng);
-            const maxLng = Math.min(INDONESIA_BOUNDS.maxLng, biasPoint.lng + dLng);
-            const minLat = Math.max(INDONESIA_BOUNDS.minLat, biasPoint.lat - dLat);
-            const maxLat = Math.min(INDONESIA_BOUNDS.maxLat, biasPoint.lat + dLat);
-            nomUrl.searchParams.set(
-              'viewbox',
-              `${minLng.toFixed(6)},${maxLat.toFixed(6)},${maxLng.toFixed(6)},${minLat.toFixed(6)}`
-            );
-          }
-          const nomRes = await fetch(nomUrl.toString());
-          if (nomRes.ok) {
-            const rows = (await nomRes.json()) as Array<{
-              lat?: string;
-              lon?: string;
-            }>;
-            const validHits = (rows || [])
-              .map((r) => {
-                const lat = Number(r?.lat);
-                const lng = Number(r?.lon);
-                if (!isWithinIndonesia(lat, lng)) return null;
-                return {
-                  lat,
-                  lng,
-                  dist: biasPoint
-                    ? calculateHaversineDistanceKm(biasPoint, { lat, lng })
-                    : 0,
-                };
-              })
-              .filter((v): v is NonNullable<typeof v> => v !== null)
-              .sort((a, b) => (biasPoint ? a.dist - b.dist : 0));
-
-            if (validHits.length > 0) {
-              const nomPoint = { lat: validHits[0].lat, lng: validHits[0].lng };
-              setCoords(nomPoint);
-              setNotice('');
-              setFormError('');
-              return nomPoint;
-            }
-          }
-        } catch {
-          // Ignore direct Nominatim error and show helpful notice
-        }
-
+        // Never show "lokasi tidak ditemukan" — guide user to tap OpenStreetMap directly
         setNotice(
-          `Alamat "${trimmed}" belum ditemukan di ${
-            activeMapProvider === 'Google' ? 'Google Maps' : 'OpenStreetMap'
-          }. Ketuk "Pilih Titik di Peta" atau gunakan koordinat GPS HP.`
+          'Ketuk langsung di peta OpenStreetMap di bawah untuk mengunci titik ke jalan terdekat secara otomatis.'
         );
         return undefined;
       } catch {
         setNotice(
-          'Gagal mencari koordinat alamat. Periksa koneksi atau gunakan "Pilih Titik di Peta" / GPS HP.'
+          'Ketuk langsung di peta OpenStreetMap atau tekan "Pilih Titik di Peta" untuk mengunci titik ke jalan.'
         );
         return undefined;
       } finally {
@@ -1277,10 +1231,11 @@ export function CustomerPage({
     return promise;
   };
 
-  // Gentle debounce auto-geocode if user finishes typing manually and pauses without blurring yet
+  // Gentle debounce auto-geocode when field unlocked and typing manually
   useEffect(() => {
     const trimmed = pickupAddress.trim();
     if (
+      (pickupPinLocked && !isFixingPickupOnce) ||
       trimmed.length < 5 ||
       pickupCoords ||
       lastResolvedPickupTextRef.current === trimmed
@@ -1292,11 +1247,18 @@ export function CustomerPage({
     }, 950);
     return () => window.clearTimeout(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [pickupAddress, pickupCoords, resolvedCityName]);
+  }, [
+    pickupAddress,
+    pickupCoords,
+    resolvedCityName,
+    pickupPinLocked,
+    isFixingPickupOnce,
+  ]);
 
   useEffect(() => {
     const trimmed = destinationAddress.trim();
     if (
+      destinationPinLocked ||
       trimmed.length < 5 ||
       destinationCoords ||
       lastResolvedDestTextRef.current === trimmed
@@ -1308,73 +1270,51 @@ export function CustomerPage({
     }, 950);
     return () => window.clearTimeout(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [destinationAddress, destinationCoords, resolvedCityName]);
+  }, [destinationAddress, destinationCoords, resolvedCityName, destinationPinLocked]);
 
   const triggerReverseGeocodeForTarget = (
     target: 'pickup' | 'destination',
     coords: LatLngPoint,
     markerText: string
   ) => {
-    const providerParam = activeMapProvider === 'Google' ? 'google' : 'osm';
-    fetch(
-      `/api/maps/reverse-geocode?lat=${encodeURIComponent(coords.lat)}&lng=${encodeURIComponent(coords.lng)}&provider=${providerParam}`
-    )
-      .then((res) => (res.ok ? res.json() : null))
-      .then(
-        (
-          data: {
-            address?: string;
-            outOfRange?: boolean;
-            quotaExceeded?: boolean;
-          } | null
-        ) => {
-          if (data?.quotaExceeded && activeMapProvider === 'Google') {
-            window.dispatchEvent(
-              new CustomEvent('gmp-quota-exceeded', {
-                detail: { message: 'Kuota Google Geocoding tercapai.' },
-              })
-            );
+    reverseGeocodeGeoapify(coords)
+      .then((rev) => {
+        const resolvedText = !rev.outOfRange ? rev.address?.trim() : '';
+        if (!resolvedText) return;
+        if (target === 'pickup') {
+          if (lastResolvedPickupTextRef.current === markerText) {
+            lastResolvedPickupTextRef.current = resolvedText;
+            setPickupAddress(resolvedText);
           }
-          const resolvedText =
-            data && !data.outOfRange ? data.address?.trim() : '';
-          if (!resolvedText) return;
-          if (target === 'pickup') {
-            if (lastResolvedPickupTextRef.current === markerText) {
-              lastResolvedPickupTextRef.current = resolvedText;
-              setPickupAddress(resolvedText);
-            }
-          } else {
-            if (lastResolvedDestTextRef.current === markerText) {
-              lastResolvedDestTextRef.current = resolvedText;
-              setDestinationAddress(resolvedText);
-            }
+        } else {
+          if (lastResolvedDestTextRef.current === markerText) {
+            lastResolvedDestTextRef.current = resolvedText;
+            setDestinationAddress(resolvedText);
           }
         }
-      )
+      })
       .catch(() => {
-        // Keep coordinate label cleanly
+        // Keep coordinate / road label cleanly
       });
   };
 
-  const handleLocationPickedFromMaps = (address: string, coords: LatLngPoint) => {
+  const handleLocationPickedFromMaps = (
+    address: string,
+    coords: LatLngPoint
+  ) => {
     const target = mapPickerMode;
-    const cleanAddr = address.trim();
+    const cleanAddr =
+      address.trim() || `${coords.lat.toFixed(5)}, ${coords.lng.toFixed(5)}`;
     const isCoordOnly =
       /^(-?\d{1,2}(?:\.\d+)?)\s*,\s*(-?\d{1,3}(?:\.\d+)?)$/.test(cleanAddr);
 
     if (target === 'pickup') {
-      lastResolvedPickupTextRef.current = cleanAddr;
-      setPickupAddress(address);
-      setPickupCoords(coords);
-      setPickupGeocodeNotice('');
+      lockPickupWithCoords(coords, cleanAddr);
       if (isCoordOnly) {
         triggerReverseGeocodeForTarget('pickup', coords, cleanAddr);
       }
     } else if (target === 'destination') {
-      lastResolvedDestTextRef.current = cleanAddr;
-      setDestinationAddress(address);
-      setDestinationCoords(coords);
-      setDestGeocodeNotice('');
+      lockDestWithCoords(coords, cleanAddr);
       if (isCoordOnly) {
         triggerReverseGeocodeForTarget('destination', coords, cleanAddr);
       }
@@ -1384,35 +1324,8 @@ export function CustomerPage({
 
   const handleInlineMapPickPoint = (
     target: 'pickup' | 'destination',
-    coords: LatLngPoint
-  ) => {
-    if (!isWithinIndonesia(coords.lat, coords.lng)) {
-      const setter =
-        target === 'pickup' ? setPickupGeocodeNotice : setDestGeocodeNotice;
-      setter(OUT_OF_RANGE_MESSAGE);
-      return;
-    }
-    const coordLabel = `${coords.lat.toFixed(5)}, ${coords.lng.toFixed(5)}`;
-    if (target === 'pickup') {
-      lastResolvedPickupTextRef.current = coordLabel;
-      setPickupAddress(coordLabel);
-      setPickupCoords(coords);
-      setPickupGeocodeNotice('');
-    } else {
-      lastResolvedDestTextRef.current = coordLabel;
-      setDestinationAddress(coordLabel);
-      setDestinationCoords(coords);
-      setDestGeocodeNotice('');
-    }
-    setFormError('');
-
-    triggerReverseGeocodeForTarget(target, coords, coordLabel);
-  };
-
-  const handleInlinePlacePicked = (
-    target: 'pickup' | 'destination',
     coords: LatLngPoint,
-    address: string
+    roadName?: string
   ) => {
     if (!isWithinIndonesia(coords.lat, coords.lng)) {
       const setter =
@@ -1420,38 +1333,15 @@ export function CustomerPage({
       setter(OUT_OF_RANGE_MESSAGE);
       return;
     }
-    const cleanAddr =
-      address.trim() || `${coords.lat.toFixed(5)}, ${coords.lng.toFixed(5)}`;
+    const baseLabel =
+      roadName?.trim() || `${coords.lat.toFixed(5)}, ${coords.lng.toFixed(5)}`;
     if (target === 'pickup') {
-      lastResolvedPickupTextRef.current = cleanAddr;
-      setPickupAddress(cleanAddr);
-      setPickupCoords(coords);
-      setPickupGeocodeNotice('');
+      lockPickupWithCoords(coords, baseLabel);
     } else {
-      lastResolvedDestTextRef.current = cleanAddr;
-      setDestinationAddress(cleanAddr);
-      setDestinationCoords(coords);
-      setDestGeocodeNotice('');
+      lockDestWithCoords(coords, baseLabel);
     }
     setFormError('');
-  };
-
-  const handleGoogleRouteComputed = (result: GoogleRouteResult) => {
-    setMeasuringDistance(false);
-    if (result.outOfRange) {
-      setRouteOutOfRangeMessage(result.errorMessage || OUT_OF_RANGE_MESSAGE);
-      setDistanceProof('');
-      return;
-    }
-    if (result.distanceKm > 0) {
-      setRouteOutOfRangeMessage('');
-      applyAutomaticDistanceKm(
-        result.distanceKm,
-        'google_routes',
-        `google_routes:${Date.now()}`,
-        result.durationSeconds
-      );
-    }
+    triggerReverseGeocodeForTarget(target, coords, baseLabel);
   };
 
   const handleOrderSubmit = async (e: FormEvent) => {
@@ -1475,7 +1365,6 @@ export function CustomerPage({
     setSubmittingOrder(true);
 
     try {
-      // Ensure manually typed addresses are resolved immediately even if user clicked PESAN SEKARANG straight away
       const [resolvedPickup, resolvedDest] = await Promise.all([
         pickupCoords
           ? Promise.resolve(pickupCoords)
@@ -1487,7 +1376,7 @@ export function CustomerPage({
 
       if (!resolvedPickup || !resolvedDest) {
         setFormError(
-          'Alamat jemput atau tujuan belum memiliki koordinat. Gunakan tombol "Pilih Titik di Peta" atau tombol "Pakai GPS".'
+          'Ketuk titik jemput dan titik tujuan langsung di peta OpenStreetMap (otomatis menempel ke jalan & mengunci koordinat).'
         );
         return;
       }
@@ -1506,78 +1395,48 @@ export function CustomerPage({
         return;
       }
 
-      // Preserve already-measured KM when proof exists, or compute/measure fresh KM
+      // Single Geoapify Motorcycle Routing measurement (NO Haversine / OSRM / Google fallback)
       let authoritativeKm =
-        pickupCoords && destinationCoords
+        pickupCoords && destinationCoords && distanceProof
           ? Math.max(0.1, Math.round(calculatedKm * 10) / 10)
-          : Math.max(
-              0.1,
-              Math.round(
-                calculateCoordsDistanceKm(resolvedPickup, resolvedDest) * 10
-              ) / 10
-            );
+          : 0;
       let authoritativeDuration: number | null =
         pickupCoords && destinationCoords ? routeDurationSeconds : null;
-      let authoritativeSource: DistanceMeasurementSource =
-        pickupCoords && destinationCoords ? distanceSource : 'haversine_gps';
       let authoritativeProof =
         pickupCoords && destinationCoords ? distanceProof : '';
 
-      const hasValidGoogleRoute =
-        activeMapProvider === 'Google' &&
-        Boolean(pickupCoords && destinationCoords) &&
-        authoritativeSource === 'google_routes';
-
-      if (
-        !hasValidGoogleRoute &&
-        (!pickupCoords || !destinationCoords || !authoritativeProof)
-      ) {
-        try {
-          const dmRes = await fetch('/api/maps/measure-distance', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              pickupLat: resolvedPickup.lat,
-              pickupLng: resolvedPickup.lng,
-              destLat: resolvedDest.lat,
-              destLng: resolvedDest.lng,
-            }),
-          });
-          const dmData = (await dmRes.json().catch(() => ({}))) as {
-            outOfRange?: boolean;
-            fareError?: boolean;
-            reason?: string;
-            distanceKm?: number | null;
-            durationSeconds?: number | null;
-            measurementSource?: DistanceMeasurementSource;
-            distanceProof?: string;
-          };
-          if (dmData.outOfRange || dmData.fareError) {
-            const msg = dmData.reason || OUT_OF_RANGE_MESSAGE;
-            setRouteOutOfRangeMessage(msg);
-            setFormError(msg);
-            return;
-          }
-          if (dmRes.ok && typeof dmData.distanceKm === 'number') {
-            authoritativeKm = Math.max(
-              0.1,
-              Math.round(dmData.distanceKm * 10) / 10
-            );
-            authoritativeDuration =
-              typeof dmData.durationSeconds === 'number'
-                ? dmData.durationSeconds
-                : null;
-            authoritativeSource =
-              dmData.measurementSource === 'osrm_openstreetmap'
-                ? 'osrm_openstreetmap'
-                : dmData.measurementSource === 'google_distance_matrix'
-                  ? 'google_distance_matrix'
-                  : 'haversine_gps';
-            authoritativeProof = dmData.distanceProof || '';
-          }
-        } catch {
-          // Keep freshly computed Haversine KM cleanly
+      if (!authoritativeProof || authoritativeKm <= 0) {
+        const routeRes = await measureGeoapifyRoute([
+          resolvedPickup,
+          resolvedDest,
+        ]);
+        if (routeRes.missingApiKey) {
+          const msg =
+            routeRes.error || 'GEOAPIFY_API_KEY belum dikonfigurasi.';
+          setMissingApiKeyError(msg);
+          setFormError(msg);
+          return;
         }
+        if (routeRes.outOfRange) {
+          const msg = routeRes.error || OUT_OF_RANGE_MESSAGE;
+          setRouteOutOfRangeMessage(msg);
+          setFormError(msg);
+          return;
+        }
+        if (typeof routeRes.distanceKm !== 'number') {
+          setFormError(
+            routeRes.error ||
+              'Gagal menghitung jarak jalan Geoapify. Coba pilih ulang titik di peta OpenStreetMap.'
+          );
+          return;
+        }
+        authoritativeKm = Math.max(
+          0.1,
+          Math.round(routeRes.distanceKm * 10) / 10
+        );
+        authoritativeDuration = routeRes.durationSeconds;
+        authoritativeProof =
+          routeRes.distanceProof || `geoapify_routing:${Date.now()}`;
       }
 
       if (
@@ -1614,9 +1473,9 @@ export function CustomerPage({
         destinationCoords: resolvedDest,
         customerCoords: userCoords || resolvedPickup,
         distanceKm: authoritativeKm,
-        distanceSource: authoritativeSource,
-        mapyangdipakai: activeMapProvider,
-        mapProvider: activeMapProvider,
+        distanceSource: 'geoapify_routing',
+        mapyangdipakai: 'osm',
+        mapProvider: 'osm',
         distanceProof: authoritativeProof,
         fareAmount: authoritativeFare,
         foodItems: [],
@@ -1648,18 +1507,23 @@ export function CustomerPage({
       setCustomerName('');
       setPickupAddress(autoPickupAddress || '');
       setPickupCoords(userCoords || undefined);
+      setPickupPinLocked(Boolean(userCoords));
+      setFixPickupUsed(false);
+      setIsFixingPickupOnce(false);
       lastResolvedPickupTextRef.current = autoPickupAddress || '';
       setPickupGeocodeNotice('');
       setDestinationAddress('');
       setDestinationCoords(undefined);
+      setDestinationPinLocked(false);
       lastResolvedDestTextRef.current = '';
       setDestGeocodeNotice('');
       setDeliveryNote('');
       setCalculatedKm(1);
       setRouteDurationSeconds(null);
       setRouteOutOfRangeMessage('');
-      setDistanceSource('haversine_gps');
+      setDistanceSource('geoapify_routing');
       setDistanceProof('');
+      setRoutePolyline([]);
       setCalcFeedback('');
     } catch (err) {
       const msg = err instanceof Error ? err.message : '';
@@ -2004,28 +1868,46 @@ export function CustomerPage({
                   </p>
                 </div>
 
-                {latestOrder.driverPhone && (
-                  <div className="flex flex-wrap items-center gap-2 shrink-0">
-                    <a
-                      href={`tel:${latestOrder.driverPhone.replace(/[^+\d]/g, '')}`}
-                      className="min-h-[44px] px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-extrabold inline-flex items-center gap-1.5 shadow-xs"
-                    >
-                      <Phone className="w-4 h-4" />
-                      <span>Telepon Driver</span>
-                    </a>
-                    <a
-                      href={`https://wa.me/${latestOrder.driverPhone
-                        .replace(/\D/g, '')
-                        .replace(/^0/, '62')}`}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="min-h-[44px] px-4 py-2 rounded-xl bg-teal-700 hover:bg-teal-800 text-white text-xs font-extrabold inline-flex items-center gap-1.5 shadow-xs"
-                    >
-                      <ExternalLink className="w-4 h-4" />
-                      <span>WhatsApp Driver</span>
-                    </a>
-                  </div>
-                )}
+                <div className="flex flex-wrap items-center gap-2 shrink-0">
+                  {latestOrder.driverPhone && (
+                    <>
+                      <a
+                        href={`tel:${latestOrder.driverPhone.replace(/[^+\d]/g, '')}`}
+                        className="min-h-[44px] px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-extrabold inline-flex items-center gap-1.5 shadow-xs"
+                      >
+                        <Phone className="w-4 h-4" />
+                        <span>Telepon Driver</span>
+                      </a>
+                      <a
+                        href={`https://wa.me/${latestOrder.driverPhone
+                          .replace(/\D/g, '')
+                          .replace(/^0/, '62')}`}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="min-h-[44px] px-4 py-2 rounded-xl bg-teal-700 hover:bg-teal-800 text-white text-xs font-extrabold inline-flex items-center gap-1.5 shadow-xs"
+                      >
+                        <ExternalLink className="w-4 h-4" />
+                        <span>WhatsApp Driver</span>
+                      </a>
+                    </>
+                  )}
+                  {isActiveOrderStatus(latestOrder.status) &&
+                    (latestOrder.driverUid || latestOrder.driverId) && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setOutgoingVcRequest({
+                            order: latestOrder,
+                            nonce: Date.now(),
+                          })
+                        }
+                        className="min-h-[44px] px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-extrabold inline-flex items-center gap-1.5 shadow-xs"
+                      >
+                        <Video className="w-4 h-4" />
+                        <span>Video Call Driver</span>
+                      </button>
+                    )}
+                </div>
               </div>
             )}
 
@@ -2037,19 +1919,15 @@ export function CustomerPage({
               <p className="font-semibold text-slate-900">
                 {latestOrder.pickupAddress} → {latestOrder.destinationAddress}
               </p>
-              <div className="flex flex-wrap gap-2 pt-0.5">
-                <a
-                  href={buildGoogleMapsSearchUrl(
-                    latestOrder.pickupAddress,
-                    latestOrder.pickupCoords
-                  )}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="inline-flex items-center gap-1 text-[11px] font-bold text-teal-800 hover:underline"
+              <div className="flex flex-wrap gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={() => setLiveTrackingOrder(latestOrder)}
+                  className="min-h-[42px] px-4 py-2 rounded-xl bg-teal-700 hover:bg-teal-800 text-white text-xs font-extrabold inline-flex items-center gap-2 shadow-xs"
                 >
-                  <ExternalLink className="w-3 h-3" />
-                  <span>Lihat Lokasi Jemput di Google Maps</span>
-                </a>
+                  <MapIcon className="w-4 h-4" />
+                  <span>Lacak Driver Live (Peta Full Layar OpenStreetMap)</span>
+                </button>
               </div>
             </div>
             <div>
@@ -2106,7 +1984,7 @@ export function CustomerPage({
             className="min-h-[64px] px-5 py-4 rounded-2xl bg-slate-900 hover:bg-slate-800 active:scale-[0.99] text-white font-extrabold text-sm sm:text-base flex items-center justify-center gap-2.5 shadow-sm transition-all"
           >
             <MapPin className="w-5 h-5 text-amber-400 shrink-0" />
-            <span>Cari Polres Terdekat (Google Maps)</span>
+            <span>Cari Polres Terdekat (OpenStreetMap)</span>
             <ExternalLink className="w-4 h-4 opacity-80 shrink-0" />
           </a>
         </div>
@@ -2432,7 +2310,7 @@ export function CustomerPage({
               </div>
             </div>
 
-            {/* Alamat Jemput + Pilih Titik di Peta OpenStreetMap + GPS Fallback */}
+            {/* Alamat Jemput (Auto-Lock + Perbaiki Lokasi Saya 1x) */}
             <div className="space-y-2">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <label
@@ -2444,25 +2322,46 @@ export function CustomerPage({
                     : `Alamat Jemput (${resolvedCityName})`}
                 </label>
                 <div className="flex flex-wrap items-center gap-1.5">
-                  <button
-                    type="button"
-                    disabled={gpsFieldBusy === 'pickup'}
-                    onClick={() => handleApplyPhoneGpsToField('pickup')}
-                    className="min-h-[38px] px-3 py-1.5 rounded-xl bg-teal-50 hover:bg-teal-100 text-teal-900 border border-teal-300 text-xs font-bold inline-flex items-center gap-1.5 transition-colors"
-                  >
-                    <Compass className="w-3.5 h-3.5 text-teal-700" />
-                    <span>
-                      {gpsFieldBusy === 'pickup' ? 'GPS...' : 'Pakai GPS'}
-                    </span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setMapPickerMode('pickup')}
-                    className="min-h-[38px] px-3 py-1.5 rounded-xl bg-teal-700 hover:bg-teal-800 text-white text-xs font-bold inline-flex items-center gap-1.5 transition-colors shadow-xs"
-                  >
-                    <MapIcon className="w-3.5 h-3.5" />
-                    <span>Pilih Titik di Peta</span>
-                  </button>
+                  {pickupPinLocked && !isFixingPickupOnce && !fixPickupUsed && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setIsFixingPickupOnce(true);
+                        setPickupPinLocked(false);
+                        setPickupGeocodeNotice(
+                          'Silakan perbaiki lokasi jemput Anda 1x lewat GPS atau ketuk di peta OpenStreetMap (setelah dipilih akan terkunci permanen).'
+                        );
+                      }}
+                      className="min-h-[38px] px-3 py-1.5 rounded-xl bg-amber-100 hover:bg-amber-200 text-amber-950 border border-amber-400 text-xs font-extrabold inline-flex items-center gap-1.5 transition-colors"
+                    >
+                      <Compass className="w-3.5 h-3.5 text-amber-800" />
+                      <span>Perbaiki Lokasi Saya (1x)</span>
+                    </button>
+                  )}
+
+                  {(!pickupPinLocked || isFixingPickupOnce) && (
+                    <>
+                      <button
+                        type="button"
+                        disabled={gpsFieldBusy === 'pickup'}
+                        onClick={() => handleApplyPhoneGpsToField('pickup')}
+                        className="min-h-[38px] px-3 py-1.5 rounded-xl bg-teal-50 hover:bg-teal-100 text-teal-900 border border-teal-300 text-xs font-bold inline-flex items-center gap-1.5 transition-colors"
+                      >
+                        <Compass className="w-3.5 h-3.5 text-teal-700" />
+                        <span>
+                          {gpsFieldBusy === 'pickup' ? 'GPS...' : 'Pakai GPS'}
+                        </span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setMapPickerMode('pickup')}
+                        className="min-h-[38px] px-3 py-1.5 rounded-xl bg-teal-700 hover:bg-teal-800 text-white text-xs font-bold inline-flex items-center gap-1.5 transition-colors shadow-xs"
+                      >
+                        <MapIcon className="w-3.5 h-3.5" />
+                        <span>Pilih Titik di Peta</span>
+                      </button>
+                    </>
+                  )}
                 </div>
               </div>
 
@@ -2471,8 +2370,10 @@ export function CustomerPage({
                 <input
                   id="pickup-address"
                   type="text"
+                  readOnly={pickupPinLocked && !isFixingPickupOnce}
                   value={pickupAddress}
                   onChange={(e) => {
+                    if (pickupPinLocked && !isFixingPickupOnce) return;
                     const val = e.target.value;
                     setPickupAddress(val);
                     setPickupGeocodeNotice('');
@@ -2481,30 +2382,51 @@ export function CustomerPage({
                       (loc) => loc.name.toLowerCase() === val.trim().toLowerCase()
                     );
                     if (matched) {
-                      lastResolvedPickupTextRef.current = val.trim();
-                      setPickupCoords({ lat: matched.lat, lng: matched.lng });
+                      void snapPointToRoad({
+                        lat: matched.lat,
+                        lng: matched.lng,
+                      }).then((snapped) => {
+                        lockPickupWithCoords(
+                          { lat: snapped.lat, lng: snapped.lng },
+                          matched.name
+                        );
+                      });
                     } else {
                       lastResolvedPickupTextRef.current = '';
                       setPickupCoords(undefined);
                     }
                   }}
                   onBlur={() => {
-                    if (pickupAddress.trim() && !pickupCoords) {
+                    if (
+                      (!pickupPinLocked || isFixingPickupOnce) &&
+                      pickupAddress.trim() &&
+                      !pickupCoords
+                    ) {
                       void resolveAddressCoordinates('pickup', pickupAddress);
                     }
                   }}
                   onKeyDown={(e) => {
                     if (e.key === 'Enter') {
                       e.preventDefault();
-                      void resolveAddressCoordinates('pickup', pickupAddress, true);
+                      if (!pickupPinLocked || isFixingPickupOnce) {
+                        void resolveAddressCoordinates(
+                          'pickup',
+                          pickupAddress,
+                          true
+                        );
+                      }
                     }
                   }}
                   placeholder={
                     serviceType === 'DELIVERY'
-                      ? `Ketik alamat ambil paket atau pilih di peta (${resolvedCityName})`
-                      : `Ketik alamat jemput atau pilih di peta (${resolvedCityName})`
+                      ? `Ketuk di peta atau isi alamat ambil paket (${resolvedCityName})`
+                      : `Ketuk di peta atau isi alamat jemput (${resolvedCityName})`
                   }
-                  className="w-full min-h-[46px] pl-10 pr-10 py-2.5 bg-slate-50 border border-slate-200 focus:bg-white focus:border-teal-600 focus:outline-none focus:ring-2 focus:ring-teal-600/15 rounded-xl text-sm text-slate-900 placeholder:text-slate-400 transition-colors"
+                  className={`w-full min-h-[46px] pl-10 pr-10 py-2.5 border rounded-xl text-sm transition-colors ${
+                    pickupPinLocked && !isFixingPickupOnce
+                      ? 'bg-emerald-50/70 border-emerald-300 text-slate-900 font-semibold cursor-not-allowed'
+                      : 'bg-slate-50 border-slate-200 focus:bg-white focus:border-teal-600 focus:outline-none focus:ring-2 focus:ring-teal-600/15 text-slate-900 placeholder:text-slate-400'
+                  }`}
                 />
                 {resolvingPickup && (
                   <Loader2 className="w-4 h-4 text-teal-700 animate-spin absolute right-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
@@ -2515,75 +2437,78 @@ export function CustomerPage({
                 {resolvingPickup ? (
                   <span className="text-[11px] font-semibold text-teal-800 inline-flex items-center gap-1">
                     <Loader2 className="w-3 h-3 animate-spin" />
-                    <span>Mencari koordinat alamat otomatis...</span>
+                    <span>Mengunci titik jemput ke jalan...</span>
                   </span>
                 ) : pickupCoords ? (
-                  <span className="text-[11px] font-mono text-emerald-700 font-semibold tabular-nums">
-                    Pin Terkunci: {pickupCoords.lat.toFixed(5)}, {pickupCoords.lng.toFixed(5)}
+                  <span className="text-[11px] font-mono text-emerald-700 font-bold tabular-nums inline-flex items-center gap-1">
+                    <Lock className="w-3 h-3" />
+                    <span>
+                      {fixPickupUsed
+                        ? `Pin Terkunci Permanen: ${pickupCoords.lat.toFixed(5)}, ${pickupCoords.lng.toFixed(5)}`
+                        : `Pin Terkunci (Nempel Jalan): ${pickupCoords.lat.toFixed(5)}, ${pickupCoords.lng.toFixed(5)}`}
+                    </span>
                   </span>
                 ) : pickupGeocodeNotice ? (
-                  <div className="flex flex-wrap items-center gap-2">
-                    <span className="text-[11px] text-rose-700 font-medium">
-                      {pickupGeocodeNotice}
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() => handleApplyPhoneGpsToField('pickup')}
-                      className="px-2.5 py-1 rounded-lg bg-teal-700 hover:bg-teal-800 text-white text-[11px] font-bold inline-flex items-center gap-1"
-                    >
-                      <Compass className="w-3 h-3" />
-                      <span>Pakai Koordinat GPS Saya</span>
-                    </button>
-                  </div>
+                  <span className="text-[11px] text-amber-800 font-semibold">
+                    {pickupGeocodeNotice}
+                  </span>
                 ) : (
                   <span className="text-[11px] text-slate-500 font-medium">
-                    Ketuk &ldquo;Pilih Titik di Peta&rdquo;, tombol GPS, atau ketik alamat lalu keluar kolom
+                    Ketuk langsung di peta OpenStreetMap atau tekan &ldquo;Pakai GPS&rdquo;
                   </span>
                 )}
               </div>
 
-              <div className="flex flex-wrap gap-1.5 pt-0.5">
-                {savedLocations.slice(0, 4).map((loc) => (
-                  <button
-                    key={`saved-pickup-${loc.id}`}
-                    type="button"
-                    onClick={() => {
-                      const coords = { lat: loc.lat, lng: loc.lng };
-                      lastResolvedPickupTextRef.current = loc.address;
-                      setPickupAddress(loc.address);
-                      setPickupCoords(coords);
-                      setPickupGeocodeNotice('');
-                    }}
-                    className={`px-2.5 py-1.5 rounded-lg text-xs font-semibold border transition-colors whitespace-nowrap ${
-                      pickupAddress === loc.address
-                        ? 'bg-emerald-700 text-white border-emerald-700'
-                        : 'bg-emerald-50 text-emerald-900 border-emerald-200 hover:border-emerald-400'
-                    }`}
-                  >
-                    ★ {loc.label}
-                  </button>
-                ))}
-                {quickPickupLandmarks.map((loc) => (
-                  <button
-                    key={`pickup-${loc.name}`}
-                    type="button"
-                    onClick={() => {
-                      const coords = { lat: loc.lat, lng: loc.lng };
-                      lastResolvedPickupTextRef.current = loc.name;
-                      setPickupAddress(loc.name);
-                      setPickupCoords(coords);
-                      setPickupGeocodeNotice('');
-                    }}
-                    className={`px-2.5 py-1.5 rounded-lg text-xs font-medium border transition-colors whitespace-nowrap ${
-                      pickupAddress === loc.name
-                        ? 'bg-teal-700 text-white border-teal-700'
-                        : 'bg-slate-50 text-slate-700 border-slate-200 hover:border-teal-400 hover:text-teal-800'
-                    }`}
-                  >
-                    {loc.name}
-                  </button>
-                ))}
-              </div>
+              {(!pickupPinLocked || isFixingPickupOnce) && (
+                <div className="flex flex-wrap gap-1.5 pt-0.5">
+                  {savedLocations.slice(0, 4).map((loc) => (
+                    <button
+                      key={`saved-pickup-${loc.id}`}
+                      type="button"
+                      onClick={() => {
+                        void snapPointToRoad({ lat: loc.lat, lng: loc.lng }).then(
+                          (snapped) => {
+                            lockPickupWithCoords(
+                              { lat: snapped.lat, lng: snapped.lng },
+                              loc.address
+                            );
+                          }
+                        );
+                      }}
+                      className={`px-2.5 py-1.5 rounded-lg text-xs font-semibold border transition-colors whitespace-nowrap ${
+                        pickupAddress === loc.address
+                          ? 'bg-emerald-700 text-white border-emerald-700'
+                          : 'bg-emerald-50 text-emerald-900 border-emerald-200 hover:border-emerald-400'
+                      }`}
+                    >
+                      ★ {loc.label}
+                    </button>
+                  ))}
+                  {quickPickupLandmarks.map((loc) => (
+                    <button
+                      key={`pickup-${loc.name}`}
+                      type="button"
+                      onClick={() => {
+                        void snapPointToRoad({ lat: loc.lat, lng: loc.lng }).then(
+                          (snapped) => {
+                            lockPickupWithCoords(
+                              { lat: snapped.lat, lng: snapped.lng },
+                              loc.name
+                            );
+                          }
+                        );
+                      }}
+                      className={`px-2.5 py-1.5 rounded-lg text-xs font-medium border transition-colors whitespace-nowrap ${
+                        pickupAddress === loc.name
+                          ? 'bg-teal-700 text-white border-teal-700'
+                          : 'bg-slate-50 text-slate-700 border-slate-200 hover:border-teal-400 hover:text-teal-800'
+                      }`}
+                    >
+                      {loc.name}
+                    </button>
+                  ))}
+                </div>
+              )}
 
               {/* KOLOM BARU BIKE: PATOKAN ALAMAT TITIK JEMPUT - KETIK MANUAL */}
               {serviceType === 'BIKE' && (
@@ -2677,7 +2602,7 @@ export function CustomerPage({
               )}
             </div>
 
-            {/* Alamat Tujuan + Pilih Titik di Peta OpenStreetMap + GPS Fallback */}
+            {/* Alamat Tujuan (Auto-Snap & Lock Geoapify) */}
             <div className="space-y-2">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <label
@@ -2687,25 +2612,46 @@ export function CustomerPage({
                   Alamat Tujuan / Pengantaran
                 </label>
                 <div className="flex flex-wrap items-center gap-1.5">
-                  <button
-                    type="button"
-                    disabled={gpsFieldBusy === 'destination'}
-                    onClick={() => handleApplyPhoneGpsToField('destination')}
-                    className="min-h-[38px] px-3 py-1.5 rounded-xl bg-teal-50 hover:bg-teal-100 text-teal-900 border border-teal-300 text-xs font-bold inline-flex items-center gap-1.5 transition-colors"
-                  >
-                    <Compass className="w-3.5 h-3.5 text-teal-700" />
-                    <span>
-                      {gpsFieldBusy === 'destination' ? 'GPS...' : 'Pakai GPS'}
-                    </span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setMapPickerMode('destination')}
-                    className="min-h-[38px] px-3 py-1.5 rounded-xl bg-teal-700 hover:bg-teal-800 text-white text-xs font-bold inline-flex items-center gap-1.5 transition-colors shadow-xs"
-                  >
-                    <MapIcon className="w-3.5 h-3.5" />
-                    <span>Pilih Titik di Peta</span>
-                  </button>
+                  {destinationPinLocked ? (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setDestinationPinLocked(false);
+                        setDestinationCoords(undefined);
+                        setDestinationAddress('');
+                        lastResolvedDestTextRef.current = '';
+                        setDestGeocodeNotice('');
+                        setRoutePolyline([]);
+                        setDistanceProof('');
+                      }}
+                      className="min-h-[38px] px-3 py-1.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-800 border border-slate-300 text-xs font-bold inline-flex items-center gap-1.5"
+                    >
+                      <MapIcon className="w-3.5 h-3.5 text-teal-700" />
+                      <span>Ganti Tujuan</span>
+                    </button>
+                  ) : (
+                    <>
+                      <button
+                        type="button"
+                        disabled={gpsFieldBusy === 'destination'}
+                        onClick={() => handleApplyPhoneGpsToField('destination')}
+                        className="min-h-[38px] px-3 py-1.5 rounded-xl bg-teal-50 hover:bg-teal-100 text-teal-900 border border-teal-300 text-xs font-bold inline-flex items-center gap-1.5 transition-colors"
+                      >
+                        <Compass className="w-3.5 h-3.5 text-teal-700" />
+                        <span>
+                          {gpsFieldBusy === 'destination' ? 'GPS...' : 'Pakai GPS'}
+                        </span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setMapPickerMode('destination')}
+                        className="min-h-[38px] px-3 py-1.5 rounded-xl bg-teal-700 hover:bg-teal-800 text-white text-xs font-bold inline-flex items-center gap-1.5 transition-colors shadow-xs"
+                      >
+                        <MapIcon className="w-3.5 h-3.5" />
+                        <span>Pilih Titik di Peta</span>
+                      </button>
+                    </>
+                  )}
                 </div>
               </div>
 
@@ -2714,8 +2660,10 @@ export function CustomerPage({
                 <input
                   id="destination-address"
                   type="text"
+                  readOnly={destinationPinLocked}
                   value={destinationAddress}
                   onChange={(e) => {
+                    if (destinationPinLocked) return;
                     const val = e.target.value;
                     setDestinationAddress(val);
                     setDestGeocodeNotice('');
@@ -2724,15 +2672,26 @@ export function CustomerPage({
                       (loc) => loc.name.toLowerCase() === val.trim().toLowerCase()
                     );
                     if (matched) {
-                      lastResolvedDestTextRef.current = val.trim();
-                      setDestinationCoords({ lat: matched.lat, lng: matched.lng });
+                      void snapPointToRoad({
+                        lat: matched.lat,
+                        lng: matched.lng,
+                      }).then((snapped) => {
+                        lockDestWithCoords(
+                          { lat: snapped.lat, lng: snapped.lng },
+                          matched.name
+                        );
+                      });
                     } else {
                       lastResolvedDestTextRef.current = '';
                       setDestinationCoords(undefined);
                     }
                   }}
                   onBlur={() => {
-                    if (destinationAddress.trim() && !destinationCoords) {
+                    if (
+                      !destinationPinLocked &&
+                      destinationAddress.trim() &&
+                      !destinationCoords
+                    ) {
                       void resolveAddressCoordinates(
                         'destination',
                         destinationAddress
@@ -2742,19 +2701,25 @@ export function CustomerPage({
                   onKeyDown={(e) => {
                     if (e.key === 'Enter') {
                       e.preventDefault();
-                      void resolveAddressCoordinates(
-                        'destination',
-                        destinationAddress,
-                        true
-                      );
+                      if (!destinationPinLocked) {
+                        void resolveAddressCoordinates(
+                          'destination',
+                          destinationAddress,
+                          true
+                        );
+                      }
                     }
                   }}
                   placeholder={
                     serviceType === 'DELIVERY'
-                      ? `Ketik alamat tujuan paket atau pilih di peta (${resolvedCityName})`
-                      : `Ketik alamat tujuan atau pilih di peta (${resolvedCityName})`
+                      ? `Ketuk di peta atau isi alamat tujuan paket (${resolvedCityName})`
+                      : `Ketuk di peta atau isi alamat tujuan (${resolvedCityName})`
                   }
-                  className="w-full min-h-[46px] pl-10 pr-10 py-2.5 bg-slate-50 border border-slate-200 focus:bg-white focus:border-teal-600 focus:outline-none focus:ring-2 focus:ring-teal-600/15 rounded-xl text-sm text-slate-900 placeholder:text-slate-400 transition-colors"
+                  className={`w-full min-h-[46px] pl-10 pr-10 py-2.5 border rounded-xl text-sm transition-colors ${
+                    destinationPinLocked
+                      ? 'bg-amber-50/60 border-amber-300 text-slate-900 font-semibold cursor-not-allowed'
+                      : 'bg-slate-50 border-slate-200 focus:bg-white focus:border-teal-600 focus:outline-none focus:ring-2 focus:ring-teal-600/15 text-slate-900 placeholder:text-slate-400'
+                  }`}
                 />
                 {resolvingDest && (
                   <Loader2 className="w-4 h-4 text-teal-700 animate-spin absolute right-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
@@ -2765,76 +2730,77 @@ export function CustomerPage({
                 {resolvingDest ? (
                   <span className="text-[11px] font-semibold text-teal-800 inline-flex items-center gap-1">
                     <Loader2 className="w-3 h-3 animate-spin" />
-                    <span>Mencari koordinat alamat otomatis...</span>
+                    <span>Mengunci titik tujuan ke jalan...</span>
                   </span>
                 ) : destinationCoords ? (
-                  <span className="text-[11px] font-mono text-emerald-700 font-semibold tabular-nums">
-                    Pin Terkunci: {destinationCoords.lat.toFixed(5)},{' '}
-                    {destinationCoords.lng.toFixed(5)}
+                  <span className="text-[11px] font-mono text-emerald-700 font-bold tabular-nums inline-flex items-center gap-1">
+                    <Lock className="w-3 h-3" />
+                    <span>
+                      Pin Tujuan Terkunci: {destinationCoords.lat.toFixed(5)},{' '}
+                      {destinationCoords.lng.toFixed(5)}
+                    </span>
                   </span>
                 ) : destGeocodeNotice ? (
-                  <div className="flex flex-wrap items-center gap-2">
-                    <span className="text-[11px] text-rose-700 font-medium">
-                      {destGeocodeNotice}
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() => handleApplyPhoneGpsToField('destination')}
-                      className="px-2.5 py-1 rounded-lg bg-teal-700 hover:bg-teal-800 text-white text-[11px] font-bold inline-flex items-center gap-1"
-                    >
-                      <Compass className="w-3 h-3" />
-                      <span>Pakai Koordinat GPS Saya</span>
-                    </button>
-                  </div>
+                  <span className="text-[11px] text-amber-800 font-semibold">
+                    {destGeocodeNotice}
+                  </span>
                 ) : (
                   <span className="text-[11px] text-slate-500 font-medium">
-                    Ketuk &ldquo;Pilih Titik di Peta&rdquo;, tombol GPS, atau ketik alamat lalu keluar kolom
+                    Ketuk langsung di peta OpenStreetMap atau pilih landmark di bawah
                   </span>
                 )}
               </div>
 
-              <div className="flex flex-wrap gap-1.5 pt-0.5">
-                {savedLocations.slice(0, 4).map((loc) => (
-                  <button
-                    key={`saved-dest-${loc.id}`}
-                    type="button"
-                    onClick={() => {
-                      const coords = { lat: loc.lat, lng: loc.lng };
-                      lastResolvedDestTextRef.current = loc.address;
-                      setDestinationAddress(loc.address);
-                      setDestinationCoords(coords);
-                      setDestGeocodeNotice('');
-                    }}
-                    className={`px-2.5 py-1.5 rounded-lg text-xs font-semibold border transition-colors whitespace-nowrap ${
-                      destinationAddress === loc.address
-                        ? 'bg-emerald-700 text-white border-emerald-700'
-                        : 'bg-emerald-50 text-emerald-900 border-emerald-200 hover:border-emerald-400'
-                    }`}
-                  >
-                    ★ {loc.label}
-                  </button>
-                ))}
-                {quickDestLandmarks.map((loc) => (
-                  <button
-                    key={`dest-${loc.name}`}
-                    type="button"
-                    onClick={() => {
-                      const coords = { lat: loc.lat, lng: loc.lng };
-                      lastResolvedDestTextRef.current = loc.name;
-                      setDestinationAddress(loc.name);
-                      setDestinationCoords(coords);
-                      setDestGeocodeNotice('');
-                    }}
-                    className={`px-2.5 py-1.5 rounded-lg text-xs font-medium border transition-colors whitespace-nowrap ${
-                      destinationAddress === loc.name
-                        ? 'bg-teal-700 text-white border-teal-700'
-                        : 'bg-slate-50 text-slate-700 border-slate-200 hover:border-teal-400 hover:text-teal-800'
-                    }`}
-                  >
-                    {loc.name}
-                  </button>
-                ))}
-              </div>
+              {!destinationPinLocked && (
+                <div className="flex flex-wrap gap-1.5 pt-0.5">
+                  {savedLocations.slice(0, 4).map((loc) => (
+                    <button
+                      key={`saved-dest-${loc.id}`}
+                      type="button"
+                      onClick={() => {
+                        void snapPointToRoad({ lat: loc.lat, lng: loc.lng }).then(
+                          (snapped) => {
+                            lockDestWithCoords(
+                              { lat: snapped.lat, lng: snapped.lng },
+                              loc.address
+                            );
+                          }
+                        );
+                      }}
+                      className={`px-2.5 py-1.5 rounded-lg text-xs font-semibold border transition-colors whitespace-nowrap ${
+                        destinationAddress === loc.address
+                          ? 'bg-emerald-700 text-white border-emerald-700'
+                          : 'bg-emerald-50 text-emerald-900 border-emerald-200 hover:border-emerald-400'
+                      }`}
+                    >
+                      ★ {loc.label}
+                    </button>
+                  ))}
+                  {quickDestLandmarks.map((loc) => (
+                    <button
+                      key={`dest-${loc.name}`}
+                      type="button"
+                      onClick={() => {
+                        void snapPointToRoad({ lat: loc.lat, lng: loc.lng }).then(
+                          (snapped) => {
+                            lockDestWithCoords(
+                              { lat: snapped.lat, lng: snapped.lng },
+                              loc.name
+                            );
+                          }
+                        );
+                      }}
+                      className={`px-2.5 py-1.5 rounded-lg text-xs font-medium border transition-colors whitespace-nowrap ${
+                        destinationAddress === loc.name
+                          ? 'bg-teal-700 text-white border-teal-700'
+                          : 'bg-slate-50 text-slate-700 border-slate-200 hover:border-teal-400 hover:text-teal-800'
+                      }`}
+                    >
+                      {loc.name}
+                    </button>
+                  ))}
+                </div>
+              )}
 
               {/* KOLOM BARU BIKE: PATOKAN ALAMAT TITIK TUJUAN - KETIK MANUAL */}
               {serviceType === 'BIKE' && (
@@ -2928,10 +2894,8 @@ export function CustomerPage({
               )}
             </div>
 
-            {/* Dual Map Interaktif: OpenStreetMap Utama + Tombol Cadangan Google Maps (Lazy-Load) */}
+            {/* Single OpenStreetMap Interactive Map + Geoapify Snap & Polyline */}
             <CustomerInlineDualMap
-              activeMapProvider={activeMapProvider}
-              onChangeMapProvider={setActiveMapProvider}
               serviceType={serviceType}
               pickupCoords={pickupCoords}
               destinationCoords={destinationCoords}
@@ -2941,11 +2905,12 @@ export function CustomerPage({
                   ? { lat: activeLandmarks[0].lat, lng: activeLandmarks[0].lng }
                   : { lat: -2.8886, lng: 103.8414 }
               }
+              routePolyline={routePolyline}
+              pickupLocked={pickupPinLocked}
+              destinationLocked={destinationPinLocked}
+              allowFixPickupOnce={isFixingPickupOnce}
               onPickPoint={handleInlineMapPickPoint}
-              onPickPlace={handleInlinePlacePicked}
               onRequestGps={onRequestGps}
-              onGoogleRouteComputed={handleGoogleRouteComputed}
-              onGoogleRouteComputingChange={setMeasuringDistance}
             />
 
             {serviceType === 'DELIVERY' && (
@@ -3002,7 +2967,11 @@ export function CustomerPage({
                   )}
                 </div>
 
-                {isRouteOutOfRange ? (
+                {missingApiKeyError ? (
+                  <p className="text-xs font-semibold text-rose-800 bg-rose-50 border border-rose-200 rounded-xl px-3 py-2 leading-relaxed">
+                    {missingApiKeyError}
+                  </p>
+                ) : isRouteOutOfRange ? (
                   <p className="text-xs font-semibold text-rose-800 bg-rose-50 border border-rose-200 rounded-xl px-3 py-2 leading-relaxed">
                     {OUT_OF_RANGE_MESSAGE}
                   </p>
@@ -3011,26 +2980,18 @@ export function CustomerPage({
                     {hasExactRouteCoords ? (
                       <>
                         Diukur otomatis oleh sistem (
-                        <strong>
-                          {distanceSource === 'osrm_openstreetmap'
-                            ? 'OpenStreetMap (Nominatim + OSRM)'
-                            : distanceSource === 'google_routes'
-                              ? 'Google Maps Routes (Compute Routes)'
-                              : distanceSource === 'google_distance_matrix'
-                                ? 'Google Maps Distance Matrix'
-                                : 'GPS Haversine Otomatis'}
-                        </strong>
-                        ) dari titik jemput &amp; tujuan lalu disimpan ke Firebase. Jarak dan tarif tidak dapat diubah manual oleh customer maupun driver.
+                        <strong>Geoapify Routing (Mode Motor · Nempel Jalan)</strong>
+                        ) dari titik jemput &amp; tujuan lalu disimpan ke Firebase. Jarak, pin, dan tarif terkunci otomatis dan tidak dapat diubah manual.
                       </>
                     ) : (
-                      'Ketik alamat jemput dan tujuan lalu keluar dari kolom, gunakan "Pilih Titik di Peta", tombol "Pakai GPS", maupun Lokasi Cepat.'
+                      'Ketuk langsung di peta OpenStreetMap di atas untuk mengunci titik jemput dan tujuan ke jalan terdekat secara otomatis.'
                     )}
                   </p>
                 )}
               </div>
 
               {calcFeedback && (
-                <p className="text-xs font-medium text-teal-800 bg-teal-50 border border-teal-200 rounded-xl px-3.5 py-2.5">
+                <p className="text-xs font-medium text-amber-900 bg-amber-50 border border-amber-200 rounded-xl px-3.5 py-2.5">
                   {calcFeedback}
                 </p>
               )}
@@ -3191,9 +3152,6 @@ export function CustomerPage({
       <OsmLeafletPickerModal
         isOpen={mapPickerMode !== null}
         mode={mapPickerMode || 'pickup'}
-        serviceType={serviceType}
-        activeMapProvider={activeMapProvider}
-        onChangeMapProvider={setActiveMapProvider}
         cityName={resolvedCityName}
         initialAddress={
           mapPickerMode === 'destination' ? destinationAddress : pickupAddress
@@ -3218,6 +3176,59 @@ export function CustomerPage({
             : undefined
         }
         onRequireSignIn={onSignInGoogle}
+      />
+
+      {/* Fullscreen Live OpenStreetMap Driver Tracking Modal for Customer */}
+      {(() => {
+        const trackedOrder = liveTrackingOrder
+          ? orders.find((o) => o.id === liveTrackingOrder.id) ||
+            latestOrder ||
+            liveTrackingOrder
+          : null;
+        const assignedDriverUid =
+          trackedOrder?.driverUid || trackedOrder?.driverId || '';
+        const assignedDriverPresence = assignedDriverUid
+          ? onlineDrivers.find((d) => d.uid === assignedDriverUid)
+          : undefined;
+        return (
+          <DriverRouteMapModal
+            isOpen={Boolean(trackedOrder)}
+            role="customer"
+            order={trackedOrder}
+            driverCoords={
+              assignedDriverPresence &&
+              isWithinIndonesia(
+                assignedDriverPresence.lat,
+                assignedDriverPresence.lng
+              )
+                ? {
+                    lat: assignedDriverPresence.lat,
+                    lng: assignedDriverPresence.lng,
+                  }
+                : null
+            }
+            customerCoords={
+              userCoords ||
+              trackedOrder?.customerCoords ||
+              trackedOrder?.pickupCoords ||
+              null
+            }
+            localGpsCoords={userCoords}
+            gpsError={gpsError}
+            onRequestGps={onRequestGps}
+            onClose={() => setLiveTrackingOrder(null)}
+          />
+        );
+      })()}
+
+      {/* Video Call Driver - Customer (WebRTC STUN+TURN + Firestore Signaling) */}
+      <OrderVideoCallModal
+        orders={orders}
+        localUid={firebaseUser?.uid || ''}
+        localRole="customer"
+        localPhotoFallback={firebaseUser?.photoURL || ''}
+        outgoingRequest={outgoingVcRequest}
+        onClearOutgoingRequest={() => setOutgoingVcRequest(null)}
       />
 
     </div>
