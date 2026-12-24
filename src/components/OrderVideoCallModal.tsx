@@ -77,6 +77,10 @@ export function OrderVideoCallModal({
 
   const [localStreamVersion, setLocalStreamVersion] = useState<number>(0);
   const [remoteStreamVersion, setRemoteStreamVersion] = useState<number>(0);
+  const [preferFullScreenRemote, setPreferFullScreenRemote] =
+    useState<boolean>(false);
+  const [isRemoteRatioMatch916, setIsRemoteRatioMatch916] =
+    useState<boolean>(false);
 
   const localVideoRef = useRef<HTMLVideoElement | null>(null);
   const remoteVideoRef = useRef<HTMLVideoElement | null>(null);
@@ -240,6 +244,8 @@ export function OrderVideoCallModal({
     setIsCamOff(false);
     setMediaError('');
     setDebugStage('Menunggu lawan...');
+    setPreferFullScreenRemote(false);
+    setIsRemoteRatioMatch916(false);
     vcEndedHandledRef.current = false;
     onClearOutgoingRequest();
   }, [cleanupMediaAndPeer, onClearOutgoingRequest]);
@@ -262,6 +268,28 @@ export function OrderVideoCallModal({
       void videoEl.play().catch(() => {});
     }
   }, [remoteStreamVersion, activeOrderId, isConnected]);
+
+  const checkRemoteAspectRatioMatchesScreen = useCallback(() => {
+    const el = remoteVideoRef.current;
+    if (!el || !el.videoWidth || !el.videoHeight) {
+      setIsRemoteRatioMatch916(false);
+      return;
+    }
+    const videoRatio = el.videoWidth / el.videoHeight;
+    const screenRatio =
+      window.innerHeight > 0 ? window.innerWidth / window.innerHeight : 0;
+    const target916 = 9 / 16;
+    const isSender916 = Math.abs(videoRatio - target916) <= 0.08;
+    const isScreen916 = Math.abs(screenRatio - target916) <= 0.12;
+    setIsRemoteRatioMatch916(isSender916 && isScreen916);
+  }, []);
+
+  useEffect(() => {
+    window.addEventListener('resize', checkRemoteAspectRatioMatchesScreen);
+    return () => {
+      window.removeEventListener('resize', checkRemoteAspectRatioMatchesScreen);
+    };
+  }, [checkRemoteAspectRatioMatchesScreen]);
 
   // Call duration timer (starts ticking once connected)
   useEffect(() => {
@@ -288,9 +316,23 @@ export function OrderVideoCallModal({
           autoGainControl: true,
         },
         video: {
+          width: { ideal: 720, max: 1080 },
+          height: { ideal: 1280, max: 1920 },
+          aspectRatio: { ideal: 0.5625 },
+          frameRate: { ideal: 30 },
           facingMode: 'user',
-          width: { ideal: 640 },
-          height: { ideal: 480 },
+        },
+      },
+      {
+        audio: {
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: true,
+        },
+        video: {
+          width: { ideal: 720 },
+          height: { ideal: 1280 },
+          facingMode: 'user',
         },
       },
       { audio: true, video: true },
@@ -300,6 +342,13 @@ export function OrderVideoCallModal({
     for (const constraints of attempts) {
       try {
         const stream = await navigator.mediaDevices.getUserMedia(constraints);
+        stream.getVideoTracks().forEach((vt) => {
+          try {
+            vt.contentHint = 'motion';
+          } catch {
+            // Ignore unsupported contentHint
+          }
+        });
         localStreamRef.current = stream;
         setLocalStreamVersion((v) => v + 1);
         setIsMicMuted(false);
@@ -322,6 +371,32 @@ export function OrderVideoCallModal({
     );
     return null;
   }, []);
+
+  const applyHdVideoSenderParameters = useCallback(
+    async (pc: RTCPeerConnection, specificSender?: RTCRtpSender) => {
+      const senders = specificSender
+        ? [specificSender]
+        : pc.getSenders().filter((s) => s.track?.kind === 'video');
+      for (const sender of senders) {
+        try {
+          const params = sender.getParameters();
+          if (!params.encodings || params.encodings.length === 0) {
+            params.encodings = [{}];
+          }
+          params.degradationPreference = 'maintain-resolution';
+          params.encodings = params.encodings.map((enc) => ({
+            ...enc,
+            maxBitrate: 2500000,
+            maxFramerate: 30,
+          }));
+          await sender.setParameters(params);
+        } catch {
+          // Ignore if browser rejects setParameters prior to negotiation
+        }
+      }
+    },
+    []
+  );
 
   const flushPendingCandidates = useCallback(async (pc: RTCPeerConnection) => {
     if (!pc.remoteDescription) return;
@@ -406,7 +481,10 @@ export function OrderVideoCallModal({
 
       if (params.localStream) {
         params.localStream.getTracks().forEach((track) => {
-          pc.addTrack(track, params.localStream as MediaStream);
+          const sender = pc.addTrack(track, params.localStream as MediaStream);
+          if (track.kind === 'video') {
+            void applyHdVideoSenderParameters(pc, sender);
+          }
         });
       }
 
@@ -458,6 +536,7 @@ export function OrderVideoCallModal({
             isConnectedRef.current = true;
             setIsConnected(true);
             setDebugStage('Tersambung');
+            void applyHdVideoSenderParameters(pc);
             if (retryTimerRef.current !== null) {
               window.clearTimeout(retryTimerRef.current);
               retryTimerRef.current = null;
@@ -486,7 +565,12 @@ export function OrderVideoCallModal({
 
       return pc;
     },
-    [localUid, schedule10sIceRetry, triggerAutoIceRestart]
+    [
+      applyHdVideoSenderParameters,
+      localUid,
+      schedule10sIceRetry,
+      triggerAutoIceRestart,
+    ]
   );
 
   // Detect incoming VC from live orders list
@@ -920,27 +1004,42 @@ export function OrderVideoCallModal({
   if (!activeOrderId) return null;
 
   // 2. Fullscreen Active Video Call Screen
+  const remoteObjectFit: 'contain' | 'cover' =
+    preferFullScreenRemote && isRemoteRatioMatch916 ? 'cover' : 'contain';
+
   return (
     <div
       role="dialog"
       aria-modal="true"
       aria-label="Layar Video Call MUBA.JEK"
-      className="fixed inset-0 z-[130] bg-slate-950 text-white flex flex-col justify-between overflow-hidden"
+      className="fixed inset-0 z-[130] bg-black text-white flex flex-col justify-between overflow-hidden"
     >
       {/* Remote Video Background */}
-      <div className="relative flex-1 w-full h-full flex items-center justify-center bg-slate-900">
+      <div className="relative flex-1 w-full h-full flex items-center justify-center bg-black">
         <video
+          id="remoteVideo"
           ref={remoteVideoRef}
           autoPlay
           playsInline
-          className={`w-full h-full object-cover ${
-            isConnected ? 'opacity-100' : 'opacity-40'
-          }`}
+          onLoadedMetadata={checkRemoteAspectRatioMatchesScreen}
+          onResize={checkRemoteAspectRatioMatchesScreen}
+          style={{
+            position: 'fixed',
+            top: 0,
+            left: 0,
+            width: '100vw',
+            height: '100dvh',
+            objectFit: remoteObjectFit,
+            backgroundColor: 'black',
+            transform: 'scale(1)',
+            zIndex: 0,
+          }}
+          className={isConnected ? 'opacity-100' : 'opacity-40'}
         />
 
         {/* Opponent Info Card when video stream is connecting or camera off */}
         {!isConnected && (
-          <div className="absolute inset-0 flex flex-col items-center justify-center px-6 text-center pointer-events-none">
+          <div className="absolute inset-0 z-10 flex flex-col items-center justify-center px-6 text-center pointer-events-none">
             {isSafeImageSrc(opponentPhoto) ? (
               <img
                 src={opponentPhoto}
@@ -965,7 +1064,7 @@ export function OrderVideoCallModal({
         )}
 
         {/* Top Bar: Opponent Name + Photo + Duration + Debug Status */}
-        <div className="absolute top-0 inset-x-0 p-4 bg-gradient-to-b from-slate-950/90 via-slate-950/55 to-transparent flex items-start justify-between gap-3">
+        <div className="absolute top-0 inset-x-0 z-20 p-4 bg-gradient-to-b from-slate-950/90 via-slate-950/55 to-transparent flex items-start justify-between gap-3">
           <div className="flex items-center gap-3 min-w-0">
             {isSafeImageSrc(opponentPhoto) ? (
               <img
@@ -1013,16 +1112,37 @@ export function OrderVideoCallModal({
                 </span>
               )}
             </div>
+            {isConnected && (
+              <div className="flex items-center gap-1.5">
+                <span className="px-2.5 py-0.5 rounded-full bg-emerald-950/90 border border-emerald-400/50 text-emerald-300 text-[10px] font-extrabold">
+                  HD 720p - Video Lawan
+                </span>
+                {isRemoteRatioMatch916 && (
+                  <button
+                    type="button"
+                    onClick={() => setPreferFullScreenRemote((v) => !v)}
+                    className="px-2.5 py-0.5 rounded-full bg-slate-900/90 hover:bg-slate-800 border border-white/25 text-white text-[10px] font-bold"
+                  >
+                    {remoteObjectFit === 'cover' ? 'Pas Layar' : 'Full 9:16'}
+                  </button>
+                )}
+              </div>
+            )}
           </div>
         </div>
 
         {/* Local Self-Preview (PiP) */}
-        <div className="absolute bottom-24 right-4 w-28 h-40 sm:w-36 sm:h-48 rounded-2xl overflow-hidden border-2 border-white/40 bg-slate-800 shadow-2xl">
+        <div
+          style={{ width: '110px', height: '160px', borderRadius: '16px' }}
+          className="absolute bottom-24 right-4 z-20 overflow-hidden border-2 border-white/40 bg-slate-800 shadow-2xl"
+        >
           <video
+            id="localVideo"
             ref={localVideoRef}
             autoPlay
             playsInline
             muted
+            style={{ objectFit: 'cover' }}
             className={`w-full h-full object-cover ${
               isCamOff ? 'hidden' : 'block'
             }`}
@@ -1037,14 +1157,14 @@ export function OrderVideoCallModal({
 
         {/* Media Permission / Warning Banner */}
         {mediaError && (
-          <div className="absolute bottom-24 left-4 right-36 sm:right-44 bg-amber-950/90 border border-amber-400/50 text-amber-100 rounded-xl px-3 py-2 text-xs font-semibold">
+          <div className="absolute bottom-24 left-4 right-36 sm:right-44 z-20 bg-amber-950/90 border border-amber-400/50 text-amber-100 rounded-xl px-3 py-2 text-xs font-semibold">
             {mediaError}
           </div>
         )}
       </div>
 
       {/* Bottom Control Bar: Matikan Mic, Matikan Kamera, Tutup Panggilan */}
-      <div className="bg-slate-950 border-t border-white/10 px-4 py-4 pb-6 flex items-center justify-center gap-3 sm:gap-5">
+      <div className="relative z-20 bg-slate-950 border-t border-white/10 px-4 py-4 pb-6 flex items-center justify-center gap-3 sm:gap-5">
         <button
           type="button"
           onClick={handleToggleMic}
