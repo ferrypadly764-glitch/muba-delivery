@@ -50,6 +50,11 @@ function formatCallDuration(seconds: number): string {
   return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
 }
 
+type ActiveVcDebugStage =
+  | VcDebugStage
+  | 'Tersambung - Audio + Video'
+  | 'Masih Menghubungi... Coba Jalur Lain';
+
 export function OrderVideoCallModal({
   orders,
   localUid,
@@ -65,7 +70,7 @@ export function OrderVideoCallModal({
 
   const [liveOrder, setLiveOrder] = useState<LiveOrderVcSnapshot | null>(null);
   const [debugStage, setDebugStage] =
-    useState<VcDebugStage>('Menunggu lawan...');
+    useState<ActiveVcDebugStage>('Menunggu lawan...');
   const [turnActive, setTurnActive] = useState<boolean>(false);
   const [retryAttempt, setRetryAttempt] = useState<number>(0);
   const [mediaError, setMediaError] = useState<string>('');
@@ -74,22 +79,24 @@ export function OrderVideoCallModal({
   const [isCamOff, setIsCamOff] = useState<boolean>(false);
   const [durationSec, setDurationSec] = useState<number>(0);
   const [isConnected, setIsConnected] = useState<boolean>(false);
+  const [hasRemoteVideoStream, setHasRemoteVideoStream] =
+    useState<boolean>(false);
 
   const [localStreamVersion, setLocalStreamVersion] = useState<number>(0);
   const [remoteStreamVersion, setRemoteStreamVersion] = useState<number>(0);
-  const [preferFullScreenRemote, setPreferFullScreenRemote] =
-    useState<boolean>(false);
-  const [isRemoteRatioMatch916, setIsRemoteRatioMatch916] =
-    useState<boolean>(false);
 
   const localVideoRef = useRef<HTMLVideoElement | null>(null);
   const remoteVideoRef = useRef<HTMLVideoElement | null>(null);
+  const remoteAudioRef = useRef<HTMLAudioElement | null>(null);
 
   const pcRef = useRef<RTCPeerConnection | null>(null);
   const localStreamRef = useRef<MediaStream | null>(null);
   const remoteStreamRef = useRef<MediaStream | null>(null);
+  const remoteAudioStreamRef = useRef<MediaStream | null>(null);
 
   const restartCountRef = useRef<number>(0);
+  const hasTried8sRestartRef = useRef<boolean>(false);
+  const markedConnectedFirestoreRef = useRef<boolean>(false);
   const handledOfferRestartRef = useRef<number>(-1);
   const handledAnswerRestartRef = useRef<number>(-1);
   const addedCandidateIdsRef = useRef<Set<string>>(new Set());
@@ -222,11 +229,30 @@ export function OrderVideoCallModal({
       });
       remoteStreamRef.current = null;
     }
+    if (remoteAudioStreamRef.current) {
+      remoteAudioStreamRef.current.getTracks().forEach((track) => {
+        try {
+          track.stop();
+        } catch {
+          // Ignore stop errors
+        }
+      });
+      remoteAudioStreamRef.current = null;
+    }
+    if (remoteVideoRef.current) {
+      remoteVideoRef.current.srcObject = null;
+    }
+    if (remoteAudioRef.current) {
+      remoteAudioRef.current.srcObject = null;
+    }
     pendingIceCandidatesRef.current = [];
     addedCandidateIdsRef.current.clear();
     handledOfferRestartRef.current = -1;
     handledAnswerRestartRef.current = -1;
     restartCountRef.current = 0;
+    hasTried8sRestartRef.current = false;
+    markedConnectedFirestoreRef.current = false;
+    isConnectedRef.current = false;
   }, [clearTimers, stopIncomingRingtone]);
 
   const closeModalFully = useCallback(() => {
@@ -237,6 +263,7 @@ export function OrderVideoCallModal({
     setLiveOrder(null);
     setIncomingOrder(null);
     setIsConnected(false);
+    setHasRemoteVideoStream(false);
     setDurationSec(0);
     setRetryAttempt(0);
     setTurnActive(false);
@@ -244,8 +271,6 @@ export function OrderVideoCallModal({
     setIsCamOff(false);
     setMediaError('');
     setDebugStage('Menunggu lawan...');
-    setPreferFullScreenRemote(false);
-    setIsRemoteRatioMatch916(false);
     vcEndedHandledRef.current = false;
     onClearOutgoingRequest();
   }, [cleanupMediaAndPeer, onClearOutgoingRequest]);
@@ -262,34 +287,22 @@ export function OrderVideoCallModal({
 
   useEffect(() => {
     const videoEl = remoteVideoRef.current;
-    const stream = remoteStreamRef.current;
-    if (videoEl && stream && videoEl.srcObject !== stream) {
-      videoEl.srcObject = stream;
+    const videoStream = remoteStreamRef.current;
+    if (videoEl && videoStream) {
+      if (videoEl.srcObject !== videoStream) {
+        videoEl.srcObject = videoStream;
+      }
       void videoEl.play().catch(() => {});
     }
-  }, [remoteStreamVersion, activeOrderId, isConnected]);
-
-  const checkRemoteAspectRatioMatchesScreen = useCallback(() => {
-    const el = remoteVideoRef.current;
-    if (!el || !el.videoWidth || !el.videoHeight) {
-      setIsRemoteRatioMatch916(false);
-      return;
+    const audioEl = remoteAudioRef.current;
+    const audioStream = remoteAudioStreamRef.current;
+    if (audioEl && audioStream) {
+      if (audioEl.srcObject !== audioStream) {
+        audioEl.srcObject = audioStream;
+      }
+      void audioEl.play().catch(() => {});
     }
-    const videoRatio = el.videoWidth / el.videoHeight;
-    const screenRatio =
-      window.innerHeight > 0 ? window.innerWidth / window.innerHeight : 0;
-    const target916 = 9 / 16;
-    const isSender916 = Math.abs(videoRatio - target916) <= 0.08;
-    const isScreen916 = Math.abs(screenRatio - target916) <= 0.12;
-    setIsRemoteRatioMatch916(isSender916 && isScreen916);
-  }, []);
-
-  useEffect(() => {
-    window.addEventListener('resize', checkRemoteAspectRatioMatchesScreen);
-    return () => {
-      window.removeEventListener('resize', checkRemoteAspectRatioMatchesScreen);
-    };
-  }, [checkRemoteAspectRatioMatchesScreen]);
+  }, [remoteStreamVersion, activeOrderId, isConnected]);
 
   // Call duration timer (starts ticking once connected)
   useEffect(() => {
@@ -342,13 +355,22 @@ export function OrderVideoCallModal({
     for (const constraints of attempts) {
       try {
         const stream = await navigator.mediaDevices.getUserMedia(constraints);
-        stream.getVideoTracks().forEach((vt) => {
-          try {
-            vt.contentHint = 'motion';
-          } catch {
-            // Ignore unsupported contentHint
+        stream.getTracks().forEach((track) => {
+          track.enabled = true;
+          if (track.kind === 'video') {
+            try {
+              track.contentHint = 'motion';
+            } catch {
+              // Ignore unsupported contentHint
+            }
           }
         });
+        console.info(
+          '[MUBA.JEK VC] localStream tracks:',
+          stream
+            .getTracks()
+            .map((t) => `${t.kind}:${t.enabled}:${t.readyState}`)
+        );
         localStreamRef.current = stream;
         setLocalStreamVersion((v) => v + 1);
         setIsMicMuted(false);
@@ -398,6 +420,40 @@ export function OrderVideoCallModal({
     []
   );
 
+  const ensureSendRecvTransceivers = useCallback(
+    (pc: RTCPeerConnection, allowAddMissing: boolean) => {
+      try {
+        if (allowAddMissing) {
+          const transceivers = pc.getTransceivers();
+          const hasAudio = transceivers.some(
+            (t) =>
+              t.sender.track?.kind === 'audio' ||
+              t.receiver.track?.kind === 'audio'
+          );
+          const hasVideo = transceivers.some(
+            (t) =>
+              t.sender.track?.kind === 'video' ||
+              t.receiver.track?.kind === 'video'
+          );
+          if (!hasAudio) {
+            pc.addTransceiver('audio', { direction: 'sendrecv' });
+          }
+          if (!hasVideo) {
+            pc.addTransceiver('video', { direction: 'sendrecv' });
+          }
+        }
+        pc.getTransceivers().forEach((transceiver) => {
+          if (transceiver.direction !== 'sendrecv') {
+            transceiver.direction = 'sendrecv';
+          }
+        });
+      } catch {
+        // Ignore unsupported transceiver direction updates
+      }
+    },
+    []
+  );
+
   const flushPendingCandidates = useCallback(async (pc: RTCPeerConnection) => {
     if (!pc.remoteDescription) return;
     const queued = [...pendingIceCandidatesRef.current];
@@ -411,23 +467,25 @@ export function OrderVideoCallModal({
     }
   }, []);
 
-  const triggerAutoIceRestart = useCallback(async () => {
+  const triggerSingleIceRestart = useCallback(async () => {
     const pc = pcRef.current;
     const orderId = activeOrderIdRef.current;
     const callId = activeCallIdRef.current;
     if (!pc || !orderId || !callId || vcEndedHandledRef.current) return;
-    if (isConnectedRef.current) return;
+    if (isConnectedRef.current || hasTried8sRestartRef.current) return;
 
-    if (callRoleRef.current === 'caller') {
-      const nextRestart = restartCountRef.current + 1;
-      if (nextRestart > 6) return;
-      restartCountRef.current = nextRestart;
-      setRetryAttempt(nextRestart);
-      setDebugStage('Menghubungi TURN...');
-      try {
-        if (typeof pc.restartIce === 'function') {
-          pc.restartIce();
-        }
+    hasTried8sRestartRef.current = true;
+    const nextRestart = restartCountRef.current + 1;
+    restartCountRef.current = nextRestart;
+    setRetryAttempt(nextRestart);
+    setDebugStage('Masih Menghubungi... Coba Jalur Lain');
+
+    try {
+      if (typeof pc.restartIce === 'function') {
+        pc.restartIce();
+      }
+      if (callRoleRef.current === 'caller') {
+        ensureSendRecvTransceivers(pc, true);
         const offer = await pc.createOffer({ iceRestart: true });
         await pc.setLocalDescription(offer);
         await writeVcOfferToFirestore({
@@ -438,25 +496,32 @@ export function OrderVideoCallModal({
           offer,
           restartCount: nextRestart,
         });
-      } catch {
-        // Keep waiting for next cycle
       }
-    } else {
-      setDebugStage('Menghubungi TURN...');
+    } catch {
+      // Ignore single retry errors
     }
-  }, [localUid]);
+  }, [ensureSendRecvTransceivers, localUid]);
 
-  const schedule10sIceRetry = useCallback(() => {
+  const schedule8sIceRetry = useCallback(() => {
     if (retryTimerRef.current !== null) {
       window.clearTimeout(retryTimerRef.current);
+      retryTimerRef.current = null;
     }
+    if (hasTried8sRestartRef.current) return;
     retryTimerRef.current = window.setTimeout(() => {
-      if (!isConnectedRef.current && !vcEndedHandledRef.current) {
-        void triggerAutoIceRestart();
-        schedule10sIceRetry();
+      retryTimerRef.current = null;
+      const pc = pcRef.current;
+      if (
+        pc &&
+        !isConnectedRef.current &&
+        !vcEndedHandledRef.current &&
+        (pc.iceConnectionState === 'checking' ||
+          pc.iceConnectionState === 'new')
+      ) {
+        void triggerSingleIceRestart();
       }
-    }, 10000);
-  }, [triggerAutoIceRestart]);
+    }, 8000);
+  }, [triggerSingleIceRestart]);
 
   const setupPeerConnection = useCallback(
     (params: {
@@ -475,12 +540,14 @@ export function OrderVideoCallModal({
       const pc = createVcPeerConnection();
       pcRef.current = pc;
 
-      const remoteStream = new MediaStream();
-      remoteStreamRef.current = remoteStream;
+      remoteStreamRef.current = null;
+      remoteAudioStreamRef.current = null;
+      setHasRemoteVideoStream(false);
       setRemoteStreamVersion((v) => v + 1);
 
       if (params.localStream) {
         params.localStream.getTracks().forEach((track) => {
+          track.enabled = true;
           const sender = pc.addTrack(track, params.localStream as MediaStream);
           if (track.kind === 'video') {
             void applyHdVideoSenderParameters(pc, sender);
@@ -488,23 +555,33 @@ export function OrderVideoCallModal({
         });
       }
 
+      if (params.role === 'caller') {
+        ensureSendRecvTransceivers(pc, true);
+      }
+
       pc.ontrack = (event) => {
-        if (event.streams && event.streams[0]) {
-          event.streams[0].getTracks().forEach((t) => {
-            if (!remoteStream.getTracks().some((et) => et.id === t.id)) {
-              remoteStream.addTrack(t);
-            }
-          });
-        } else if (
-          event.track &&
-          !remoteStream.getTracks().some((et) => et.id === event.track.id)
-        ) {
-          remoteStream.addTrack(event.track);
+        const stream =
+          event.streams && event.streams[0]
+            ? event.streams[0]
+            : new MediaStream([event.track]);
+
+        if (event.track.kind === 'video') {
+          remoteStreamRef.current = stream;
+          setHasRemoteVideoStream(true);
+          setRemoteStreamVersion((v) => v + 1);
+          if (remoteVideoRef.current) {
+            remoteVideoRef.current.srcObject = stream;
+            void remoteVideoRef.current.play().catch(() => {});
+          }
         }
-        setRemoteStreamVersion((v) => v + 1);
-        if (remoteVideoRef.current) {
-          remoteVideoRef.current.srcObject = remoteStream;
-          void remoteVideoRef.current.play().catch(() => {});
+
+        if (event.track.kind === 'audio') {
+          remoteAudioStreamRef.current = stream;
+          setRemoteStreamVersion((v) => v + 1);
+          if (remoteAudioRef.current) {
+            remoteAudioRef.current.srcObject = stream;
+            void remoteAudioRef.current.play().catch(() => {});
+          }
         }
       };
 
@@ -527,36 +604,64 @@ export function OrderVideoCallModal({
       const handleConnChange = () => {
         const iceState = pc.iceConnectionState;
         const connState = pc.connectionState;
-        if (
-          iceState === 'connected' ||
-          iceState === 'completed' ||
-          connState === 'connected'
-        ) {
-          if (!isConnectedRef.current) {
-            isConnectedRef.current = true;
-            setIsConnected(true);
-            setDebugStage('Tersambung');
-            void applyHdVideoSenderParameters(pc);
-            if (retryTimerRef.current !== null) {
-              window.clearTimeout(retryTimerRef.current);
-              retryTimerRef.current = null;
-            }
+
+        if (connState === 'connected') {
+          isConnectedRef.current = true;
+          setIsConnected(true);
+          setDebugStage('Tersambung');
+          void applyHdVideoSenderParameters(pc);
+          if (retryTimerRef.current !== null) {
+            window.clearTimeout(retryTimerRef.current);
+            retryTimerRef.current = null;
+          }
+          if (!markedConnectedFirestoreRef.current) {
+            markedConnectedFirestoreRef.current = true;
             void markOrderVideoCallConnectedInFirestore(params.orderId).catch(
               () => {}
             );
           }
-        } else if (iceState === 'checking' || connState === 'connecting') {
-          if (!isConnectedRef.current) {
-            setDebugStage('Menghubungi TURN...');
+          return;
+        }
+
+        if (iceState === 'connected' || iceState === 'completed') {
+          isConnectedRef.current = true;
+          setIsConnected(true);
+          setDebugStage('Tersambung - Audio + Video');
+          void applyHdVideoSenderParameters(pc);
+          if (retryTimerRef.current !== null) {
+            window.clearTimeout(retryTimerRef.current);
+            retryTimerRef.current = null;
           }
-        } else if (iceState === 'failed' || connState === 'failed') {
+          if (!markedConnectedFirestoreRef.current) {
+            markedConnectedFirestoreRef.current = true;
+            void markOrderVideoCallConnectedInFirestore(params.orderId).catch(
+              () => {}
+            );
+          }
+          return;
+        }
+
+        if (iceState === 'disconnected') {
           isConnectedRef.current = false;
           setIsConnected(false);
           setDebugStage('Menghubungi TURN...');
-          void triggerAutoIceRestart();
-        } else if (iceState === 'disconnected') {
+          schedule8sIceRetry();
+          return;
+        }
+
+        if (iceState === 'failed' || connState === 'failed') {
+          isConnectedRef.current = false;
+          setIsConnected(false);
+          void triggerSingleIceRestart();
+          return;
+        }
+
+        if (
+          (iceState === 'new' || iceState === 'checking') &&
+          !isConnectedRef.current &&
+          !hasTried8sRestartRef.current
+        ) {
           setDebugStage('Menghubungi TURN...');
-          schedule10sIceRetry();
         }
       };
 
@@ -567,9 +672,10 @@ export function OrderVideoCallModal({
     },
     [
       applyHdVideoSenderParameters,
+      ensureSendRecvTransceivers,
       localUid,
-      schedule10sIceRetry,
-      triggerAutoIceRestart,
+      schedule8sIceRetry,
+      triggerSingleIceRestart,
     ]
   );
 
@@ -641,6 +747,7 @@ export function OrderVideoCallModal({
           localStream: stream,
         });
 
+        ensureSendRecvTransceivers(pc, true);
         const offer = await pc.createOffer({
           offerToReceiveAudio: true,
           offerToReceiveVideo: true,
@@ -654,7 +761,7 @@ export function OrderVideoCallModal({
           offer,
           restartCount: 0,
         });
-        schedule10sIceRetry();
+        schedule8sIceRetry();
       } catch {
         setMediaError('Gagal memulai panggilan Video Call ke Firebase.');
       }
@@ -669,7 +776,8 @@ export function OrderVideoCallModal({
     cleanupMediaAndPeer,
     acquireLocalMedia,
     setupPeerConnection,
-    schedule10sIceRetry,
+    ensureSendRecvTransceivers,
+    schedule8sIceRetry,
   ]);
 
   const handleAcceptIncomingCall = async () => {
@@ -682,6 +790,7 @@ export function OrderVideoCallModal({
     vcEndedHandledRef.current = false;
     setIncomingOrder(null);
     setIsConnected(false);
+    setHasRemoteVideoStream(false);
     setDurationSec(0);
     setRetryAttempt(0);
     setTurnActive(false);
@@ -705,7 +814,7 @@ export function OrderVideoCallModal({
       localRole,
       localPhotoFallback,
     }).catch(() => {});
-    schedule10sIceRetry();
+    schedule8sIceRetry();
   };
 
   const handleRejectIncomingCall = async () => {
@@ -779,13 +888,13 @@ export function OrderVideoCallModal({
               offerRestart
             );
             try {
-              setDebugStage('Menghubungi TURN...');
               await pc.setRemoteDescription(
                 new RTCSessionDescription({
                   type: 'offer',
                   sdp: session.offer.sdp,
                 })
               );
+              ensureSendRecvTransceivers(pc, false);
               await flushPendingCandidates(pc);
               const answer = await pc.createAnswer();
               await pc.setLocalDescription(answer);
@@ -808,13 +917,13 @@ export function OrderVideoCallModal({
           if (answerRestart > handledAnswerRestartRef.current) {
             handledAnswerRestartRef.current = answerRestart;
             try {
-              setDebugStage('Menghubungi TURN...');
               await pc.setRemoteDescription(
                 new RTCSessionDescription({
                   type: 'answer',
                   sdp: session.answer.sdp,
                 })
               );
+              ensureSendRecvTransceivers(pc, false);
               await flushPendingCandidates(pc);
             } catch {
               // Ignore transient SDP race
@@ -857,7 +966,14 @@ export function OrderVideoCallModal({
       unsubSession();
       unsubCandidates();
     };
-  }, [activeOrderId, activeCallId, callRole, localUid, flushPendingCandidates]);
+  }, [
+    activeOrderId,
+    activeCallId,
+    callRole,
+    localUid,
+    ensureSendRecvTransceivers,
+    flushPendingCandidates,
+  ]);
 
   // Cleanup on unmount
   useEffect(() => {
@@ -1004,41 +1120,43 @@ export function OrderVideoCallModal({
   if (!activeOrderId) return null;
 
   // 2. Fullscreen Active Video Call Screen
-  const remoteObjectFit: 'contain' | 'cover' =
-    preferFullScreenRemote && isRemoteRatioMatch916 ? 'cover' : 'contain';
-
   return (
     <div
       role="dialog"
       aria-modal="true"
       aria-label="Layar Video Call MUBA.JEK"
-      className="fixed inset-0 z-[130] bg-black text-white flex flex-col justify-between overflow-hidden"
+      className="fixed inset-0 z-[130] bg-[#111] text-white flex flex-col justify-between overflow-hidden"
     >
-      {/* Remote Video Background */}
-      <div className="relative flex-1 w-full h-full flex items-center justify-center bg-black">
+      {/* Remote Video + Audio Background */}
+      <div className="relative flex-1 w-full h-full flex items-center justify-center bg-[#111]">
         <video
           id="remoteVideo"
           ref={remoteVideoRef}
           autoPlay
           playsInline
-          onLoadedMetadata={checkRemoteAspectRatioMatchesScreen}
-          onResize={checkRemoteAspectRatioMatchesScreen}
           style={{
             position: 'fixed',
             top: 0,
             left: 0,
             width: '100vw',
             height: '100dvh',
-            objectFit: remoteObjectFit,
-            backgroundColor: 'black',
+            objectFit: 'cover',
+            backgroundColor: '#111',
             transform: 'scale(1)',
-            zIndex: 0,
+            zIndex: 1,
           }}
-          className={isConnected ? 'opacity-100' : 'opacity-40'}
+          className="opacity-100"
+        />
+        <audio
+          id="remoteAudio"
+          ref={remoteAudioRef}
+          autoPlay
+          playsInline
+          className="hidden"
         />
 
-        {/* Opponent Info Card when video stream is connecting or camera off */}
-        {!isConnected && (
+        {/* Opponent Info Card when remoteVideo.srcObject == null */}
+        {!hasRemoteVideoStream && (
           <div className="absolute inset-0 z-10 flex flex-col items-center justify-center px-6 text-center pointer-events-none">
             {isSafeImageSrc(opponentPhoto) ? (
               <img
@@ -1094,7 +1212,8 @@ export function OrderVideoCallModal({
             <div className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-slate-900/90 border border-white/15 text-[11px] font-bold">
               <Wifi
                 className={`w-3 h-3 ${
-                  debugStage === 'Tersambung'
+                  debugStage === 'Tersambung' ||
+                  debugStage === 'Tersambung - Audio + Video'
                     ? 'text-emerald-400'
                     : debugStage === 'Ditolak' || debugStage === 'Selesai'
                       ? 'text-rose-400'
@@ -1113,20 +1232,9 @@ export function OrderVideoCallModal({
               )}
             </div>
             {isConnected && (
-              <div className="flex items-center gap-1.5">
-                <span className="px-2.5 py-0.5 rounded-full bg-emerald-950/90 border border-emerald-400/50 text-emerald-300 text-[10px] font-extrabold">
-                  HD 720p - Video Lawan
-                </span>
-                {isRemoteRatioMatch916 && (
-                  <button
-                    type="button"
-                    onClick={() => setPreferFullScreenRemote((v) => !v)}
-                    className="px-2.5 py-0.5 rounded-full bg-slate-900/90 hover:bg-slate-800 border border-white/25 text-white text-[10px] font-bold"
-                  >
-                    {remoteObjectFit === 'cover' ? 'Pas Layar' : 'Full 9:16'}
-                  </button>
-                )}
-              </div>
+              <span className="px-2.5 py-0.5 rounded-full bg-emerald-950/90 border border-emerald-400/50 text-emerald-300 text-[10px] font-extrabold">
+                HD 720p - Video Lawan
+              </span>
             )}
           </div>
         </div>
