@@ -1,10 +1,9 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import {
   Mic,
   MicOff,
-  PhoneIncoming,
   PhoneOff,
-  RefreshCw,
   User,
   Video,
   VideoOff,
@@ -12,6 +11,8 @@ import {
 } from 'lucide-react';
 import type { Order } from '../types/order';
 import {
+  acceptOrderVideoCallInFirestore,
+  cancelOrderVideoCallInFirestore,
   createVcPeerConnection,
   endOrderVideoCallInFirestore,
   LiveOrderVcSnapshot,
@@ -27,6 +28,14 @@ import {
   writeVcIceCandidateToFirestore,
   writeVcOfferToFirestore,
 } from '../services/videoCallService';
+import {
+  startRingtone,
+  startVibration,
+  stopRingtone,
+  stopVibration,
+} from '../features/video-call/services/vcMediaAlerts';
+import { IncomingCallOverlay } from '../features/video-call/components/IncomingCallOverlay';
+import { OutgoingCallScreen } from '../features/video-call/components/OutgoingCallScreen';
 import { isSafeImageSrc } from './MubaJekLogo';
 
 export interface OutgoingVideoCallRequest {
@@ -43,6 +52,34 @@ interface OrderVideoCallModalProps {
   onClearOutgoingRequest: () => void;
 }
 
+export type SingleVcCallState =
+  | 'idle'
+  | 'incoming'
+  | 'calling'
+  | 'ringing'
+  | 'accepted'
+  | 'rejected'
+  | 'cancelled'
+  | 'ended';
+
+interface CallSessionMeta {
+  orderId: string;
+  orderCode: string;
+  vcCallId: string;
+  callerId: string;
+  receiverId: string;
+  callerName: string;
+  receiverName: string;
+  callerPhotoUrl: string;
+  receiverPhotoUrl: string;
+  driverUid: string;
+  customerUid: string;
+  driverName: string;
+  customerName: string;
+  driverPhotoUrl: string;
+  customerPhotoUrl: string;
+}
+
 function formatCallDuration(seconds: number): string {
   const safe = Math.max(0, Math.floor(seconds));
   const mins = Math.floor(safe / 60);
@@ -50,10 +87,45 @@ function formatCallDuration(seconds: number): string {
   return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
 }
 
-type ActiveVcDebugStage =
-  | VcDebugStage
-  | 'Tersambung - Audio + Video'
-  | 'Masih Menghubungi... Coba Jalur Lain';
+function toMetaFromOrder(order: Order): CallSessionMeta {
+  return {
+    orderId: order.id,
+    orderCode: order.orderCode || 'MJ-0000',
+    vcCallId: order.vcCallId || '',
+    callerId: order.callerId || '',
+    receiverId: order.receiverId || '',
+    callerName: order.callerName || order.customerName || 'Pemanggil',
+    receiverName: order.receiverName || order.driverName || 'Penerima',
+    callerPhotoUrl: order.callerPhotoUrl || '',
+    receiverPhotoUrl: order.receiverPhotoUrl || '',
+    driverUid: order.driverUid || order.driverId || '',
+    customerUid: order.customerUid || '',
+    driverName: order.driverName || 'Driver MUBA.JEK',
+    customerName: order.customerName || 'Customer MUBA.JEK',
+    driverPhotoUrl: order.driverPhotoUrl || '',
+    customerPhotoUrl: order.customerPhotoUrl || '',
+  };
+}
+
+function toMetaFromLiveSnapshot(snap: LiveOrderVcSnapshot): CallSessionMeta {
+  return {
+    orderId: snap.id,
+    orderCode: snap.orderCode || 'MJ-0000',
+    vcCallId: snap.vcCallId || '',
+    callerId: snap.callerId || '',
+    receiverId: snap.receiverId || '',
+    callerName: snap.callerName || snap.customerName || 'Pemanggil',
+    receiverName: snap.receiverName || snap.driverName || 'Penerima',
+    callerPhotoUrl: snap.callerPhotoUrl || '',
+    receiverPhotoUrl: snap.receiverPhotoUrl || '',
+    driverUid: snap.driverUid || '',
+    customerUid: snap.customerUid || '',
+    driverName: snap.driverName || 'Driver MUBA.JEK',
+    customerName: snap.customerName || 'Customer MUBA.JEK',
+    driverPhotoUrl: snap.driverPhotoUrl || '',
+    customerPhotoUrl: snap.customerPhotoUrl || '',
+  };
+}
 
 export function OrderVideoCallModal({
   orders,
@@ -63,17 +135,17 @@ export function OrderVideoCallModal({
   outgoingRequest,
   onClearOutgoingRequest,
 }: OrderVideoCallModalProps) {
-  const [activeOrderId, setActiveOrderId] = useState<string | null>(null);
-  const [activeCallId, setActiveCallId] = useState<string | null>(null);
+  // Single Source of Truth for call lifecycle state
+  const [callState, setCallState] = useState<SingleVcCallState>('idle');
+  const [callMeta, setCallMeta] = useState<CallSessionMeta | null>(null);
   const [callRole, setCallRole] = useState<'caller' | 'receiver' | null>(null);
-  const [incomingOrder, setIncomingOrder] = useState<Order | null>(null);
 
-  const [liveOrder, setLiveOrder] = useState<LiveOrderVcSnapshot | null>(null);
   const [debugStage, setDebugStage] =
-    useState<ActiveVcDebugStage>('Menunggu lawan...');
+    useState<VcDebugStage>('Menunggu lawan...');
   const [turnActive, setTurnActive] = useState<boolean>(false);
-  const [retryAttempt, setRetryAttempt] = useState<number>(0);
   const [mediaError, setMediaError] = useState<string>('');
+  const [noticeText, setNoticeText] = useState<string>('');
+  const [toastNotice, setToastNotice] = useState<string>('');
 
   const [isMicMuted, setIsMicMuted] = useState<boolean>(false);
   const [isCamOff, setIsCamOff] = useState<boolean>(false);
@@ -94,109 +166,79 @@ export function OrderVideoCallModal({
   const remoteStreamRef = useRef<MediaStream | null>(null);
   const remoteAudioStreamRef = useRef<MediaStream | null>(null);
 
+  const callStateRef = useRef<SingleVcCallState>('idle');
+  const callRoleRef = useRef<'caller' | 'receiver' | null>(null);
+  const callMetaRef = useRef<CallSessionMeta | null>(null);
+  const isConnectedRef = useRef<boolean>(false);
   const restartCountRef = useRef<number>(0);
-  const hasTried8sRestartRef = useRef<boolean>(false);
+  const hasRecoveredIceRef = useRef<boolean>(false);
   const markedConnectedFirestoreRef = useRef<boolean>(false);
   const handledOfferRestartRef = useRef<number>(-1);
   const handledAnswerRestartRef = useRef<number>(-1);
   const addedCandidateIdsRef = useRef<Set<string>>(new Set());
   const pendingIceCandidatesRef = useRef<RTCIceCandidateInit[]>([]);
+  const latestVcSessionRef = useRef<{
+    orderId: string;
+    vcCallId: string;
+    callerId: string;
+    receiverId: string;
+    offer?: { sdp: string; restartCount?: number };
+    answer?: { sdp: string; restartCount?: number };
+  } | null>(null);
   const dismissedCallIdsRef = useRef<Set<string>>(new Set());
   const lastHandledNonceRef = useRef<number>(0);
-  const retryTimerRef = useRef<number | null>(null);
-  const closeTimeoutRef = useRef<number | null>(null);
-  const isConnectedRef = useRef<boolean>(false);
-  const activeCallIdRef = useRef<string | null>(null);
-  const activeOrderIdRef = useRef<string | null>(null);
-  const callRoleRef = useRef<'caller' | 'receiver' | null>(null);
-  const callerIdRef = useRef<string>('');
-  const receiverIdRef = useRef<string>('');
   const vcEndedHandledRef = useRef<boolean>(false);
 
-  useEffect(() => {
-    isConnectedRef.current = isConnected;
-  }, [isConnected]);
+  // Single-instance timer refs
+  const iceRecoveryTimerRef = useRef<number | null>(null);
+  const outgoingTimeoutTimerRef = useRef<number | null>(null);
+  const closeDelayTimerRef = useRef<number | null>(null);
+  const toastTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
-    activeCallIdRef.current = activeCallId;
-  }, [activeCallId]);
-
-  useEffect(() => {
-    activeOrderIdRef.current = activeOrderId;
-  }, [activeOrderId]);
+    callStateRef.current = callState;
+  }, [callState]);
 
   useEffect(() => {
     callRoleRef.current = callRole;
   }, [callRole]);
 
-  const stopRingtoneRef = useRef<(() => void) | null>(null);
+  useEffect(() => {
+    callMetaRef.current = callMeta;
+  }, [callMeta]);
 
-  const stopIncomingRingtone = useCallback(() => {
-    if (stopRingtoneRef.current) {
-      stopRingtoneRef.current();
-      stopRingtoneRef.current = null;
+  useEffect(() => {
+    isConnectedRef.current = isConnected;
+  }, [isConnected]);
+
+  const clearAllTimers = useCallback(() => {
+    if (iceRecoveryTimerRef.current !== null) {
+      window.clearTimeout(iceRecoveryTimerRef.current);
+      iceRecoveryTimerRef.current = null;
+    }
+    if (outgoingTimeoutTimerRef.current !== null) {
+      window.clearTimeout(outgoingTimeoutTimerRef.current);
+      outgoingTimeoutTimerRef.current = null;
+    }
+    if (closeDelayTimerRef.current !== null) {
+      window.clearTimeout(closeDelayTimerRef.current);
+      closeDelayTimerRef.current = null;
     }
   }, []);
 
-  const startIncomingRingtone = useCallback(() => {
-    stopIncomingRingtone();
-    try {
-      const AudioCtx =
-        window.AudioContext ||
-        (window as unknown as { webkitAudioContext?: typeof AudioContext })
-          .webkitAudioContext;
-      if (!AudioCtx) return;
-      const ctx = new AudioCtx();
-      let stopped = false;
-
-      const playBeep = () => {
-        if (stopped) return;
-        try {
-          if (ctx.state === 'suspended') {
-            void ctx.resume();
-          }
-          const osc = ctx.createOscillator();
-          const gain = ctx.createGain();
-          osc.type = 'sine';
-          osc.frequency.setValueAtTime(660, ctx.currentTime);
-          osc.frequency.setValueAtTime(880, ctx.currentTime + 0.16);
-          gain.gain.setValueAtTime(0.08, ctx.currentTime);
-          gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.42);
-          osc.connect(gain);
-          gain.connect(ctx.destination);
-          osc.start();
-          osc.stop(ctx.currentTime + 0.45);
-        } catch {
-          // Ignore audio autoplay block
-        }
-      };
-
-      playBeep();
-      const intervalId = window.setInterval(playBeep, 1800);
-      stopRingtoneRef.current = () => {
-        stopped = true;
-        window.clearInterval(intervalId);
-        void ctx.close().catch(() => {});
-      };
-    } catch {
-      // Ignore audio errors
+  const showBriefToast = useCallback((msg: string) => {
+    if (toastTimerRef.current !== null) {
+      window.clearTimeout(toastTimerRef.current);
+      toastTimerRef.current = null;
     }
-  }, [stopIncomingRingtone]);
-
-  const clearTimers = useCallback(() => {
-    if (retryTimerRef.current !== null) {
-      window.clearTimeout(retryTimerRef.current);
-      retryTimerRef.current = null;
-    }
-    if (closeTimeoutRef.current !== null) {
-      window.clearTimeout(closeTimeoutRef.current);
-      closeTimeoutRef.current = null;
-    }
+    setToastNotice(msg);
+    toastTimerRef.current = window.setTimeout(() => {
+      toastTimerRef.current = null;
+      setToastNotice('');
+    }, 3000);
   }, []);
 
-  const cleanupMediaAndPeer = useCallback(() => {
-    clearTimers();
-    stopIncomingRingtone();
+  const closeActivePeerConnection = useCallback(() => {
     if (pcRef.current) {
       try {
         pcRef.current.onicecandidate = null;
@@ -209,6 +251,14 @@ export function OrderVideoCallModal({
       }
       pcRef.current = null;
     }
+  }, []);
+
+  const cleanupMediaAndPeer = useCallback(() => {
+    clearAllTimers();
+    stopRingtone();
+    stopVibration();
+    closeActivePeerConnection();
+
     if (localStreamRef.current) {
       localStreamRef.current.getTracks().forEach((track) => {
         try {
@@ -239,51 +289,56 @@ export function OrderVideoCallModal({
       });
       remoteAudioStreamRef.current = null;
     }
+    if (localVideoRef.current) {
+      localVideoRef.current.srcObject = null;
+    }
     if (remoteVideoRef.current) {
       remoteVideoRef.current.srcObject = null;
     }
     if (remoteAudioRef.current) {
       remoteAudioRef.current.srcObject = null;
     }
+
     pendingIceCandidatesRef.current = [];
+    latestVcSessionRef.current = null;
     addedCandidateIdsRef.current.clear();
     handledOfferRestartRef.current = -1;
     handledAnswerRestartRef.current = -1;
     restartCountRef.current = 0;
-    hasTried8sRestartRef.current = false;
+    hasRecoveredIceRef.current = false;
     markedConnectedFirestoreRef.current = false;
     isConnectedRef.current = false;
-  }, [clearTimers, stopIncomingRingtone]);
+  }, [clearAllTimers, closeActivePeerConnection]);
 
-  const closeModalFully = useCallback(() => {
+  const resetCallToIdle = useCallback(() => {
     cleanupMediaAndPeer();
-    setActiveOrderId(null);
-    setActiveCallId(null);
+    setCallState('idle');
+    setCallMeta(null);
     setCallRole(null);
-    setLiveOrder(null);
-    setIncomingOrder(null);
     setIsConnected(false);
     setHasRemoteVideoStream(false);
     setDurationSec(0);
-    setRetryAttempt(0);
     setTurnActive(false);
     setIsMicMuted(false);
     setIsCamOff(false);
     setMediaError('');
+    setNoticeText('');
     setDebugStage('Menunggu lawan...');
     vcEndedHandledRef.current = false;
     onClearOutgoingRequest();
   }, [cleanupMediaAndPeer, onClearOutgoingRequest]);
 
-  // Attach local & remote MediaStreams reliably for Android Chrome
+  // Attach local & remote MediaStreams reliably across screen transitions
   useEffect(() => {
     const videoEl = localVideoRef.current;
     const stream = localStreamRef.current;
-    if (videoEl && stream && videoEl.srcObject !== stream) {
-      videoEl.srcObject = stream;
+    if (videoEl && stream) {
+      if (videoEl.srcObject !== stream) {
+        videoEl.srcObject = stream;
+      }
       void videoEl.play().catch(() => {});
     }
-  }, [localStreamVersion, activeOrderId, isConnected, isCamOff]);
+  }, [localStreamVersion, callState, isCamOff]);
 
   useEffect(() => {
     const videoEl = remoteVideoRef.current;
@@ -302,21 +357,21 @@ export function OrderVideoCallModal({
       }
       void audioEl.play().catch(() => {});
     }
-  }, [remoteStreamVersion, activeOrderId, isConnected]);
+  }, [remoteStreamVersion, callState, isConnected]);
 
-  // Call duration timer (starts ticking once connected)
+  // Call duration timer (starts immediately once connected)
   useEffect(() => {
-    if (!isConnected || !activeOrderId) return;
+    if (!isConnected || callState !== 'accepted') return;
     const id = window.setInterval(() => {
       setDurationSec((prev) => prev + 1);
     }, 1000);
     return () => window.clearInterval(id);
-  }, [isConnected, activeOrderId]);
+  }, [isConnected, callState]);
 
   const acquireLocalMedia = useCallback(async (): Promise<MediaStream | null> => {
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
       setMediaError(
-        'Browser ini tidak mendukung akses kamera/mikrofon WebRTC. Gunakan Google Chrome Android/Desktop versi terbaru.'
+        'Browser ini tidak mendukung akses kamera/mikrofon WebRTC. Gunakan Google Chrome terbaru.'
       );
       return null;
     }
@@ -365,12 +420,6 @@ export function OrderVideoCallModal({
             }
           }
         });
-        console.info(
-          '[MUBA.JEK VC] localStream tracks:',
-          stream
-            .getTracks()
-            .map((t) => `${t.kind}:${t.enabled}:${t.readyState}`)
-        );
         localStreamRef.current = stream;
         setLocalStreamVersion((v) => v + 1);
         setIsMicMuted(false);
@@ -389,7 +438,7 @@ export function OrderVideoCallModal({
     }
 
     setMediaError(
-      'Izin Kamera & Mikrofon ditolak. Izinkan Kamera dan Mikrofon di Chrome lalu coba lagi.'
+      'Izin Kamera & Mikrofon ditolak. Izinkan Kamera dan Mikrofon di Chrome.'
     );
     return null;
   }, []);
@@ -413,7 +462,7 @@ export function OrderVideoCallModal({
           }));
           await sender.setParameters(params);
         } catch {
-          // Ignore if browser rejects setParameters prior to negotiation
+          // Ignore prior to negotiation
         }
       }
     },
@@ -448,7 +497,7 @@ export function OrderVideoCallModal({
           }
         });
       } catch {
-        // Ignore unsupported transceiver direction updates
+        // Ignore unsupported transceiver updates
       }
     },
     []
@@ -467,61 +516,155 @@ export function OrderVideoCallModal({
     }
   }, []);
 
-  const triggerSingleIceRestart = useCallback(async () => {
-    const pc = pcRef.current;
-    const orderId = activeOrderIdRef.current;
-    const callId = activeCallIdRef.current;
-    if (!pc || !orderId || !callId || vcEndedHandledRef.current) return;
-    if (isConnectedRef.current || hasTried8sRestartRef.current) return;
-
-    hasTried8sRestartRef.current = true;
-    const nextRestart = restartCountRef.current + 1;
-    restartCountRef.current = nextRestart;
-    setRetryAttempt(nextRestart);
-    setDebugStage('Masih Menghubungi... Coba Jalur Lain');
-
-    try {
-      if (typeof pc.restartIce === 'function') {
-        pc.restartIce();
-      }
-      if (callRoleRef.current === 'caller') {
-        ensureSendRecvTransceivers(pc, true);
-        const offer = await pc.createOffer({ iceRestart: true });
-        await pc.setLocalDescription(offer);
-        await writeVcOfferToFirestore({
-          orderId,
-          vcCallId: callId,
-          callerId: callerIdRef.current || localUid,
-          receiverId: receiverIdRef.current,
-          offer,
-          restartCount: nextRestart,
-        });
-      }
-    } catch {
-      // Ignore single retry errors
-    }
-  }, [ensureSendRecvTransceivers, localUid]);
-
-  const schedule8sIceRetry = useCallback(() => {
-    if (retryTimerRef.current !== null) {
-      window.clearTimeout(retryTimerRef.current);
-      retryTimerRef.current = null;
-    }
-    if (hasTried8sRestartRef.current) return;
-    retryTimerRef.current = window.setTimeout(() => {
-      retryTimerRef.current = null;
+  const processVcSessionDoc = useCallback(
+    async (session: {
+      orderId: string;
+      vcCallId: string;
+      callerId: string;
+      receiverId: string;
+      offer?: { sdp: string; restartCount?: number };
+      answer?: { sdp: string; restartCount?: number };
+    }) => {
       const pc = pcRef.current;
-      if (
-        pc &&
-        !isConnectedRef.current &&
-        !vcEndedHandledRef.current &&
-        (pc.iceConnectionState === 'checking' ||
-          pc.iceConnectionState === 'new')
-      ) {
-        void triggerSingleIceRestart();
+      const activeRole = callRoleRef.current;
+      if (!pc || !activeRole || vcEndedHandledRef.current) return;
+
+      if (activeRole === 'receiver' && session.offer?.sdp) {
+        const offerRestart = Number(session.offer.restartCount ?? 0);
+        if (offerRestart > handledOfferRestartRef.current) {
+          handledOfferRestartRef.current = offerRestart;
+          restartCountRef.current = Math.max(
+            restartCountRef.current,
+            offerRestart
+          );
+          try {
+            await pc.setRemoteDescription(
+              new RTCSessionDescription({
+                type: 'offer',
+                sdp: session.offer.sdp,
+              })
+            );
+            ensureSendRecvTransceivers(pc, false);
+            await flushPendingCandidates(pc);
+            const answer = await pc.createAnswer();
+            await pc.setLocalDescription(answer);
+            await writeVcAnswerToFirestore({
+              orderId: session.orderId,
+              vcCallId: session.vcCallId,
+              callerId: session.callerId,
+              receiverId: session.receiverId,
+              answer,
+              restartCount: offerRestart,
+            });
+          } catch {
+            // Ignore transient SDP race
+          }
+        }
       }
-    }, 8000);
-  }, [triggerSingleIceRestart]);
+
+      if (activeRole === 'caller' && session.answer?.sdp) {
+        const answerRestart = Number(session.answer.restartCount ?? 0);
+        if (answerRestart > handledAnswerRestartRef.current) {
+          handledAnswerRestartRef.current = answerRestart;
+          try {
+            await pc.setRemoteDescription(
+              new RTCSessionDescription({
+                type: 'answer',
+                sdp: session.answer.sdp,
+              })
+            );
+            ensureSendRecvTransceivers(pc, false);
+            await flushPendingCandidates(pc);
+          } catch {
+            // Ignore transient SDP race
+          }
+        }
+      }
+    },
+    [ensureSendRecvTransceivers, flushPendingCandidates]
+  );
+
+  const handleConnectionFailure = useCallback(() => {
+    if (vcEndedHandledRef.current) return;
+    vcEndedHandledRef.current = true;
+    const orderId = callMetaRef.current?.orderId;
+    if (callMetaRef.current?.vcCallId) {
+      dismissedCallIdsRef.current.add(callMetaRef.current.vcCallId);
+    }
+    setDebugStage('Gagal tersambung, coba lagi');
+    setNoticeText('Gagal tersambung, coba lagi');
+    setIsConnected(false);
+    cleanupMediaAndPeer();
+    if (orderId) {
+      void endOrderVideoCallInFirestore(orderId).catch(() => {});
+    }
+    closeDelayTimerRef.current = window.setTimeout(() => {
+      resetCallToIdle();
+    }, 2200);
+  }, [cleanupMediaAndPeer, resetCallToIdle]);
+
+  // Single 4s ICE recovery timer: ONLY allowed to run AFTER callState === 'accepted'
+  const startPostAcceptIceGuard = useCallback(() => {
+    if (iceRecoveryTimerRef.current !== null) {
+      window.clearTimeout(iceRecoveryTimerRef.current);
+      iceRecoveryTimerRef.current = null;
+    }
+    if (
+      hasRecoveredIceRef.current ||
+      isConnectedRef.current ||
+      callStateRef.current !== 'accepted' ||
+      vcEndedHandledRef.current
+    ) {
+      return;
+    }
+
+    iceRecoveryTimerRef.current = window.setTimeout(async () => {
+      iceRecoveryTimerRef.current = null;
+      const pc = pcRef.current;
+      const meta = callMetaRef.current;
+      if (
+        !pc ||
+        !meta ||
+        !meta.vcCallId ||
+        isConnectedRef.current ||
+        hasRecoveredIceRef.current ||
+        callStateRef.current !== 'accepted' ||
+        vcEndedHandledRef.current
+      ) {
+        return;
+      }
+
+      hasRecoveredIceRef.current = true;
+      const iceState = pc.iceConnectionState;
+      if (iceState === 'connected' || iceState === 'completed') {
+        return;
+      }
+
+      const nextRestart = restartCountRef.current + 1;
+      restartCountRef.current = nextRestart;
+
+      try {
+        if (typeof pc.restartIce === 'function') {
+          pc.restartIce();
+        }
+        if (callRoleRef.current === 'caller') {
+          ensureSendRecvTransceivers(pc, true);
+          const offer = await pc.createOffer({ iceRestart: true });
+          await pc.setLocalDescription(offer);
+          await writeVcOfferToFirestore({
+            orderId: meta.orderId,
+            vcCallId: meta.vcCallId,
+            callerId: meta.callerId || localUid,
+            receiverId: meta.receiverId,
+            offer,
+            restartCount: nextRestart,
+          });
+        }
+      } catch {
+        // Fallback if single ICE restart fails
+      }
+    }, 4000);
+  }, [ensureSendRecvTransceivers, localUid]);
 
   const setupPeerConnection = useCallback(
     (params: {
@@ -530,13 +673,9 @@ export function OrderVideoCallModal({
       role: 'caller' | 'receiver';
       localStream: MediaStream | null;
     }): RTCPeerConnection => {
-      if (pcRef.current) {
-        try {
-          pcRef.current.close();
-        } catch {
-          // ignore
-        }
-      }
+      // Strictly close any prior PeerConnection first (never 2 PCs at once)
+      closeActivePeerConnection();
+
       const pc = createVcPeerConnection();
       pcRef.current = pc;
 
@@ -605,63 +744,46 @@ export function OrderVideoCallModal({
         const iceState = pc.iceConnectionState;
         const connState = pc.connectionState;
 
-        if (connState === 'connected') {
+        if (
+          connState === 'connected' ||
+          iceState === 'connected' ||
+          iceState === 'completed'
+        ) {
+          // Stop all path search / recovery timers immediately once connected
+          if (iceRecoveryTimerRef.current !== null) {
+            window.clearTimeout(iceRecoveryTimerRef.current);
+            iceRecoveryTimerRef.current = null;
+          }
           isConnectedRef.current = true;
           setIsConnected(true);
           setDebugStage('Tersambung');
           void applyHdVideoSenderParameters(pc);
-          if (retryTimerRef.current !== null) {
-            window.clearTimeout(retryTimerRef.current);
-            retryTimerRef.current = null;
-          }
           if (!markedConnectedFirestoreRef.current) {
             markedConnectedFirestoreRef.current = true;
             void markOrderVideoCallConnectedInFirestore(params.orderId).catch(
               () => {}
             );
           }
-          return;
-        }
-
-        if (iceState === 'connected' || iceState === 'completed') {
-          isConnectedRef.current = true;
-          setIsConnected(true);
-          setDebugStage('Tersambung - Audio + Video');
-          void applyHdVideoSenderParameters(pc);
-          if (retryTimerRef.current !== null) {
-            window.clearTimeout(retryTimerRef.current);
-            retryTimerRef.current = null;
-          }
-          if (!markedConnectedFirestoreRef.current) {
-            markedConnectedFirestoreRef.current = true;
-            void markOrderVideoCallConnectedInFirestore(params.orderId).catch(
-              () => {}
-            );
-          }
-          return;
-        }
-
-        if (iceState === 'disconnected') {
-          isConnectedRef.current = false;
-          setIsConnected(false);
-          setDebugStage('Menghubungi TURN...');
-          schedule8sIceRetry();
           return;
         }
 
         if (iceState === 'failed' || connState === 'failed') {
           isConnectedRef.current = false;
           setIsConnected(false);
-          void triggerSingleIceRestart();
+          if (!hasRecoveredIceRef.current && callStateRef.current === 'accepted') {
+            startPostAcceptIceGuard();
+          } else {
+            handleConnectionFailure();
+          }
           return;
         }
 
         if (
-          (iceState === 'new' || iceState === 'checking') &&
-          !isConnectedRef.current &&
-          !hasTried8sRestartRef.current
+          (iceState === 'checking' || iceState === 'disconnected') &&
+          callStateRef.current === 'accepted' &&
+          !isConnectedRef.current
         ) {
-          setDebugStage('Menghubungi TURN...');
+          setDebugStage('Menyambungkan...');
         }
       };
 
@@ -672,40 +794,64 @@ export function OrderVideoCallModal({
     },
     [
       applyHdVideoSenderParameters,
+      closeActivePeerConnection,
       ensureSendRecvTransceivers,
+      handleConnectionFailure,
       localUid,
-      schedule8sIceRetry,
-      triggerSingleIceRestart,
+      startPostAcceptIceGuard,
     ]
   );
 
-  // Detect incoming VC from live orders list
-  useEffect(() => {
-    if (!localUid || activeOrderId) return;
-    const incoming = orders.find(
-      (o) =>
-        o.vcStatus === 'memanggil' &&
-        o.receiverId === localUid &&
-        o.callerId !== localUid &&
-        o.vcCallId &&
-        !dismissedCallIdsRef.current.has(o.vcCallId)
+  // Extract primitive incoming call identifiers to prevent re-triggering on unrelated orders updates
+  const incomingOrderMatch = useMemo(() => {
+    if (!localUid) return null;
+    return (
+      orders.find(
+        (o) =>
+          o.vcStatus === 'memanggil' &&
+          o.receiverId === localUid &&
+          o.callerId !== localUid &&
+          Boolean(o.vcCallId) &&
+          !dismissedCallIdsRef.current.has(o.vcCallId || '')
+      ) || null
     );
-    if (incoming) {
-      setIncomingOrder(incoming);
-      startIncomingRingtone();
-    } else {
-      setIncomingOrder(null);
-      stopIncomingRingtone();
+  }, [orders, localUid]);
+
+  const incomingOrderId = incomingOrderMatch?.id || '';
+  const incomingVcCallId = incomingOrderMatch?.vcCallId || '';
+
+  // Single effect managing incoming detection -> startRingtone + startVibration ONCE
+  useEffect(() => {
+    if (callState === 'idle' && incomingOrderId && incomingVcCallId && incomingOrderMatch) {
+      setCallMeta(toMetaFromOrder(incomingOrderMatch));
+      setCallRole('receiver');
+      setCallState('incoming');
+      setDebugStage('Menunggu lawan...');
+      startRingtone();
+      startVibration();
+      return;
+    }
+
+    // If caller cancelled while Driver was still ringing on incoming screen
+    if (callState === 'incoming' && (!incomingOrderId || !incomingVcCallId)) {
+      stopRingtone();
+      stopVibration();
+      setCallState('idle');
+      setCallMeta(null);
+      setCallRole(null);
+      showBriefToast('Panggilan dibatalkan oleh pemanggil.');
     }
   }, [
-    orders,
-    localUid,
-    activeOrderId,
-    startIncomingRingtone,
-    stopIncomingRingtone,
+    callState,
+    incomingOrderId,
+    incomingVcCallId,
+    incomingOrderMatch,
+    showBriefToast,
   ]);
 
-  // Handle Outgoing VC Request triggered from DriverPage / CustomerPage button
+  // =========================================================================
+  // FUNGSI C (Trigger Outgoing Call - Customer / Caller)
+  // =========================================================================
   useEffect(() => {
     if (
       !outgoingRequest ||
@@ -719,16 +865,23 @@ export function OrderVideoCallModal({
     const runOutgoing = async () => {
       cleanupMediaAndPeer();
       vcEndedHandledRef.current = false;
-      setIncomingOrder(null);
       setIsConnected(false);
+      setHasRemoteVideoStream(false);
       setDurationSec(0);
-      setRetryAttempt(0);
       setTurnActive(false);
-      setDebugStage('Menunggu lawan...');
-      setActiveOrderId(outgoingRequest.order.id);
+      setNoticeText('');
+      setDebugStage('Menghubungi...');
       setCallRole('caller');
+      callRoleRef.current = 'caller';
+      setCallMeta(toMetaFromOrder(outgoingRequest.order));
+      callStateRef.current = 'calling';
+      setCallState('calling');
 
       const stream = await acquireLocalMedia();
+      if (vcEndedHandledRef.current) {
+        return;
+      }
+
       try {
         const started = await startOrderVideoCallInFirestore({
           order: outgoingRequest.order,
@@ -736,9 +889,25 @@ export function OrderVideoCallModal({
           localRole,
           localPhotoFallback,
         });
-        callerIdRef.current = started.callerId;
-        receiverIdRef.current = started.receiverId;
-        setActiveCallId(started.vcCallId);
+
+        if (vcEndedHandledRef.current) {
+          return;
+        }
+
+        const nextMeta: CallSessionMeta = {
+          ...toMetaFromOrder(outgoingRequest.order),
+          vcCallId: started.vcCallId,
+          callerId: started.callerId,
+          receiverId: started.receiverId,
+          callerName: started.callerName,
+          receiverName: started.receiverName,
+          callerPhotoUrl: started.callerPhotoUrl,
+          receiverPhotoUrl: started.receiverPhotoUrl,
+        };
+        callMetaRef.current = nextMeta;
+        setCallMeta(nextMeta);
+        callStateRef.current = 'ringing';
+        setCallState('ringing');
 
         const pc = setupPeerConnection({
           orderId: outgoingRequest.order.id,
@@ -761,9 +930,35 @@ export function OrderVideoCallModal({
           offer,
           restartCount: 0,
         });
-        schedule8sIceRetry();
+
+        // 30-second no-answer timeout for Outgoing Call
+        outgoingTimeoutTimerRef.current = window.setTimeout(() => {
+          outgoingTimeoutTimerRef.current = null;
+          if (
+            callStateRef.current !== 'calling' &&
+            callStateRef.current !== 'ringing'
+          ) {
+            return;
+          }
+          vcEndedHandledRef.current = true;
+          dismissedCallIdsRef.current.add(started.vcCallId);
+          setNoticeText('Driver tidak menjawab');
+          setDebugStage('Selesai');
+          setCallState('ended');
+          cleanupMediaAndPeer();
+          void endOrderVideoCallInFirestore(outgoingRequest.order.id).catch(
+            () => {}
+          );
+          closeDelayTimerRef.current = window.setTimeout(() => {
+            resetCallToIdle();
+          }, 2200);
+        }, 30000);
       } catch {
-        setMediaError('Gagal memulai panggilan Video Call ke Firebase.');
+        setNoticeText('Gagal memulai panggilan Video Call.');
+        setDebugStage('Gagal tersambung, coba lagi');
+        closeDelayTimerRef.current = window.setTimeout(() => {
+          resetCallToIdle();
+        }, 2200);
       }
     };
 
@@ -773,163 +968,249 @@ export function OrderVideoCallModal({
     localUid,
     localRole,
     localPhotoFallback,
-    cleanupMediaAndPeer,
     acquireLocalMedia,
-    setupPeerConnection,
+    cleanupMediaAndPeer,
     ensureSendRecvTransceivers,
-    schedule8sIceRetry,
+    resetCallToIdle,
+    setupPeerConnection,
   ]);
 
-  const handleAcceptIncomingCall = async () => {
-    if (!incomingOrder || !incomingOrder.vcCallId) return;
-    const targetOrder = incomingOrder;
-    const targetCallId = incomingOrder.vcCallId;
+  // =========================================================================
+  // FUNGSI A - handleAcceptCall (Tombol ANGKAT Hijau - HANYA 1)
+  // =========================================================================
+  const handleAcceptCall = useCallback(async () => {
+    const meta = callMetaRef.current;
+    if (!meta || !meta.orderId || !meta.vcCallId) return;
 
-    stopIncomingRingtone();
+    stopRingtone();
+    stopVibration();
     cleanupMediaAndPeer();
     vcEndedHandledRef.current = false;
-    setIncomingOrder(null);
+
     setIsConnected(false);
     setHasRemoteVideoStream(false);
     setDurationSec(0);
-    setRetryAttempt(0);
     setTurnActive(false);
-    setDebugStage('Menghubungi TURN...');
-    setActiveOrderId(targetOrder.id);
-    setActiveCallId(targetCallId);
+    setNoticeText('');
+    setDebugStage('Menyambungkan...');
+    callRoleRef.current = 'receiver';
     setCallRole('receiver');
-    callerIdRef.current = targetOrder.callerId || '';
-    receiverIdRef.current = targetOrder.receiverId || localUid;
+    callStateRef.current = 'accepted';
+    setCallState('accepted');
+
+    try {
+      await acceptOrderVideoCallInFirestore(meta.orderId);
+    } catch {
+      // Continue signaling even if transient write fails
+    }
 
     const stream = await acquireLocalMedia();
+    if (vcEndedHandledRef.current || callStateRef.current !== 'accepted') {
+      return;
+    }
+
     setupPeerConnection({
-      orderId: targetOrder.id,
-      vcCallId: targetCallId,
+      orderId: meta.orderId,
+      vcCallId: meta.vcCallId,
       role: 'receiver',
       localStream: stream,
     });
+
+    if (latestVcSessionRef.current) {
+      void processVcSessionDoc(latestVcSessionRef.current);
+    }
+
     void syncReceiverPhotoToOrderVc({
-      orderId: targetOrder.id,
+      orderId: meta.orderId,
       localUid,
       localRole,
       localPhotoFallback,
     }).catch(() => {});
-    schedule8sIceRetry();
-  };
 
-  const handleRejectIncomingCall = async () => {
-    if (!incomingOrder) return;
-    const targetOrderId = incomingOrder.id;
-    const targetCallId = incomingOrder.vcCallId;
-    if (targetCallId) {
-      dismissedCallIdsRef.current.add(targetCallId);
-    }
-    stopIncomingRingtone();
-    setIncomingOrder(null);
-    try {
-      await rejectOrderVideoCallInFirestore(targetOrderId);
-    } catch {
-      // ignore
-    }
-  };
+    startPostAcceptIceGuard();
+  }, [
+    acquireLocalMedia,
+    cleanupMediaAndPeer,
+    localPhotoFallback,
+    localRole,
+    localUid,
+    processVcSessionDoc,
+    setupPeerConnection,
+    startPostAcceptIceGuard,
+  ]);
 
-  // Live Firestore onSnapshot on the Order document itself (2-way status + live Driver/Customer names & photos)
+  // =========================================================================
+  // FUNGSI B - handleRejectCall (Tombol TOLAK Merah - HANYA 1)
+  // =========================================================================
+  const handleRejectCall = useCallback(async () => {
+    const meta = callMetaRef.current;
+    stopRingtone();
+    stopVibration();
+    if (meta?.vcCallId) {
+      dismissedCallIdsRef.current.add(meta.vcCallId);
+    }
+    vcEndedHandledRef.current = true;
+    resetCallToIdle();
+
+    if (meta?.orderId) {
+      try {
+        await rejectOrderVideoCallInFirestore(meta.orderId);
+      } catch {
+        // Ignore reject write error
+      }
+    }
+  }, [resetCallToIdle]);
+
+  // =========================================================================
+  // FUNGSI C - handleCancelCall (Tombol BATALKAN Merah Customer - HANYA 1)
+  // =========================================================================
+  const handleCancelCall = useCallback(async () => {
+    const meta = callMetaRef.current;
+    stopRingtone();
+    stopVibration();
+    if (meta?.vcCallId) {
+      dismissedCallIdsRef.current.add(meta.vcCallId);
+    }
+    vcEndedHandledRef.current = true;
+    setDebugStage('Dibatalkan');
+    resetCallToIdle();
+
+    if (meta?.orderId) {
+      try {
+        await cancelOrderVideoCallInFirestore(meta.orderId);
+      } catch {
+        // Ignore cancel write error
+      }
+    }
+  }, [resetCallToIdle]);
+
+  // =========================================================================
+  // FUNGSI D - handleHangup (Tombol TUTUP PANGGILAN saat VC Aktif - HANYA 1)
+  // =========================================================================
+  const handleHangup = useCallback(async () => {
+    const meta = callMetaRef.current;
+    stopRingtone();
+    stopVibration();
+    if (meta?.vcCallId) {
+      dismissedCallIdsRef.current.add(meta.vcCallId);
+    }
+    vcEndedHandledRef.current = true;
+    setDebugStage('Selesai');
+    setIsConnected(false);
+    cleanupMediaAndPeer();
+
+    if (meta?.orderId) {
+      try {
+        await endOrderVideoCallInFirestore(meta.orderId);
+      } catch {
+        // Ignore hangup write error
+      }
+    }
+    resetCallToIdle();
+  }, [cleanupMediaAndPeer, resetCallToIdle]);
+
+  // SINGLE Order status listener for the active call document (orders/{orderId})
+  const activeOrderId =
+    callState !== 'idle' && callState !== 'incoming'
+      ? callMeta?.orderId || ''
+      : '';
+  const activeCallId =
+    callState !== 'idle' && callState !== 'incoming'
+      ? callMeta?.vcCallId || ''
+      : '';
+
   useEffect(() => {
     if (!activeOrderId) return;
+
     const unsub = subscribeOrderForVideoCall(activeOrderId, (snap) => {
       if (!snap) return;
-      setLiveOrder(snap);
 
-      if (snap.vcStatus === 'tersambung') {
-        if (isConnectedRef.current) {
-          setDebugStage('Tersambung');
+      setCallMeta((prev) => {
+        const next = toMetaFromLiveSnapshot(snap);
+        return prev ? { ...prev, ...next } : next;
+      });
+
+      if (
+        (snap.vcStatus === 'accepted' || snap.vcStatus === 'tersambung') &&
+        (callStateRef.current === 'calling' ||
+          callStateRef.current === 'ringing')
+      ) {
+        if (outgoingTimeoutTimerRef.current !== null) {
+          window.clearTimeout(outgoingTimeoutTimerRef.current);
+          outgoingTimeoutTimerRef.current = null;
         }
-      } else if (snap.vcStatus === 'ditolak' && !vcEndedHandledRef.current) {
+        setCallState('accepted');
+        setDebugStage(
+          isConnectedRef.current ? 'Tersambung' : 'Menyambungkan...'
+        );
+        startPostAcceptIceGuard();
+        return;
+      }
+
+      if (
+        (snap.vcStatus === 'rejected' || snap.vcStatus === 'ditolak') &&
+        !vcEndedHandledRef.current
+      ) {
         vcEndedHandledRef.current = true;
+        if (snap.vcCallId) {
+          dismissedCallIdsRef.current.add(snap.vcCallId);
+        }
         setDebugStage('Ditolak');
+        setNoticeText('Driver menolak panggilan');
         setIsConnected(false);
+        setCallState('rejected');
         cleanupMediaAndPeer();
-        closeTimeoutRef.current = window.setTimeout(() => {
-          closeModalFully();
+        closeDelayTimerRef.current = window.setTimeout(() => {
+          resetCallToIdle();
         }, 2200);
-      } else if (snap.vcStatus === 'selesai' && !vcEndedHandledRef.current) {
+        return;
+      }
+
+      if (
+        (snap.vcStatus === 'cancelled' ||
+          snap.vcStatus === 'ended' ||
+          snap.vcStatus === 'selesai') &&
+        !vcEndedHandledRef.current
+      ) {
         vcEndedHandledRef.current = true;
-        setDebugStage('Selesai');
+        if (snap.vcCallId) {
+          dismissedCallIdsRef.current.add(snap.vcCallId);
+        }
+        const wasCancelled = snap.vcStatus === 'cancelled';
+        setDebugStage(wasCancelled ? 'Dibatalkan' : 'Selesai');
+        setNoticeText(
+          wasCancelled
+            ? 'Panggilan dibatalkan'
+            : 'Panggilan berakhir'
+        );
         setIsConnected(false);
+        setCallState(wasCancelled ? 'cancelled' : 'ended');
         cleanupMediaAndPeer();
-        closeTimeoutRef.current = window.setTimeout(() => {
-          closeModalFully();
-        }, 2200);
+        closeDelayTimerRef.current = window.setTimeout(() => {
+          resetCallToIdle();
+        }, 1800);
       }
     });
-    return () => unsub();
-  }, [activeOrderId, cleanupMediaAndPeer, closeModalFully]);
 
-  // Live Firestore onSnapshot for Offer / Answer + ICE Candidates
+    return () => unsub();
+  }, [
+    activeOrderId,
+    cleanupMediaAndPeer,
+    resetCallToIdle,
+    startPostAcceptIceGuard,
+  ]);
+
+  // SINGLE Session & ICE Candidates listener for Offer / Answer / ICE
   useEffect(() => {
     if (!activeOrderId || !activeCallId || !callRole) return;
 
     const unsubSession = subscribeVcSession(
       activeOrderId,
       activeCallId,
-      async (session) => {
-        const pc = pcRef.current;
-        if (!session || !pc || vcEndedHandledRef.current) return;
-
-        callerIdRef.current = session.callerId || callerIdRef.current;
-        receiverIdRef.current = session.receiverId || receiverIdRef.current;
-
-        if (callRole === 'receiver' && session.offer?.sdp) {
-          const offerRestart = Number(session.offer.restartCount ?? 0);
-          if (offerRestart > handledOfferRestartRef.current) {
-            handledOfferRestartRef.current = offerRestart;
-            restartCountRef.current = Math.max(
-              restartCountRef.current,
-              offerRestart
-            );
-            try {
-              await pc.setRemoteDescription(
-                new RTCSessionDescription({
-                  type: 'offer',
-                  sdp: session.offer.sdp,
-                })
-              );
-              ensureSendRecvTransceivers(pc, false);
-              await flushPendingCandidates(pc);
-              const answer = await pc.createAnswer();
-              await pc.setLocalDescription(answer);
-              await writeVcAnswerToFirestore({
-                orderId: activeOrderId,
-                vcCallId: activeCallId,
-                callerId: session.callerId,
-                receiverId: session.receiverId,
-                answer,
-                restartCount: offerRestart,
-              });
-            } catch {
-              // Ignore transient SDP race
-            }
-          }
-        }
-
-        if (callRole === 'caller' && session.answer?.sdp) {
-          const answerRestart = Number(session.answer.restartCount ?? 0);
-          if (answerRestart > handledAnswerRestartRef.current) {
-            handledAnswerRestartRef.current = answerRestart;
-            try {
-              await pc.setRemoteDescription(
-                new RTCSessionDescription({
-                  type: 'answer',
-                  sdp: session.answer.sdp,
-                })
-              );
-              ensureSendRecvTransceivers(pc, false);
-              await flushPendingCandidates(pc);
-            } catch {
-              // Ignore transient SDP race
-            }
-          }
-        }
+      (session) => {
+        if (!session || vcEndedHandledRef.current) return;
+        latestVcSessionRef.current = session;
+        void processVcSessionDoc(session);
       }
     );
 
@@ -937,8 +1218,8 @@ export function OrderVideoCallModal({
       activeOrderId,
       activeCallId,
       async (candidates) => {
+        if (vcEndedHandledRef.current) return;
         const pc = pcRef.current;
-        if (!pc || vcEndedHandledRef.current) return;
 
         for (const item of candidates) {
           if (!item || !item.id || item.fromUid === localUid) continue;
@@ -949,7 +1230,7 @@ export function OrderVideoCallModal({
             setTurnActive(true);
           }
 
-          if (!pc.remoteDescription) {
+          if (!pc || !pc.remoteDescription) {
             pendingIceCandidatesRef.current.push(item.candidate);
           } else {
             try {
@@ -971,13 +1252,15 @@ export function OrderVideoCallModal({
     activeCallId,
     callRole,
     localUid,
-    ensureSendRecvTransceivers,
-    flushPendingCandidates,
+    processVcSessionDoc,
   ]);
 
-  // Cleanup on unmount
+  // Final cleanup on unmount
   useEffect(() => {
     return () => {
+      if (toastTimerRef.current !== null) {
+        window.clearTimeout(toastTimerRef.current);
+      }
       cleanupMediaAndPeer();
     };
   }, [cleanupMediaAndPeer]);
@@ -1002,133 +1285,130 @@ export function OrderVideoCallModal({
     setIsCamOff(nextCamOff);
   };
 
-  const handleHangup = async () => {
-    const targetOrderId = activeOrderIdRef.current;
-    const targetCallId = activeCallIdRef.current;
-    if (targetCallId) {
-      dismissedCallIdsRef.current.add(targetCallId);
-    }
-    vcEndedHandledRef.current = true;
-    setDebugStage('Selesai');
-    setIsConnected(false);
-    cleanupMediaAndPeer();
-    if (targetOrderId) {
-      try {
-        await endOrderVideoCallInFirestore(targetOrderId);
-      } catch {
-        // Keep closing cleanly
-      }
-    }
-    closeModalFully();
-  };
-
-  // Resolve Opponent Name & Photo STRICTLY from live Firestore order snapshot
-  const resolvedSource = liveOrder || incomingOrder;
-  const opponentName = resolvedSource
+  // Resolve full opponent identity (NEVER truncated)
+  const opponentName = callMeta
     ? localRole === 'driver'
-      ? resolvedSource.customerName ||
-        (resolvedSource.callerId === resolvedSource.customerUid
-          ? resolvedSource.callerName
-          : resolvedSource.receiverName) ||
+      ? callMeta.customerName ||
+        (callMeta.callerId === callMeta.customerUid
+          ? callMeta.callerName
+          : callMeta.receiverName) ||
         'Customer MUBA.JEK'
-      : resolvedSource.driverName ||
-        (resolvedSource.callerId === resolvedSource.driverUid
-          ? resolvedSource.callerName
-          : resolvedSource.receiverName) ||
+      : callMeta.driverName ||
+        (callMeta.callerId === callMeta.driverUid
+          ? callMeta.callerName
+          : callMeta.receiverName) ||
         'Driver MUBA.JEK'
     : 'Lawan Bicara';
 
-  const opponentPhoto = resolvedSource
+  const opponentPhoto = callMeta
     ? localRole === 'driver'
-      ? resolvedSource.customerPhotoUrl ||
-        (resolvedSource.callerId === resolvedSource.customerUid
-          ? resolvedSource.callerPhotoUrl
-          : resolvedSource.receiverPhotoUrl) ||
+      ? callMeta.customerPhotoUrl ||
+        (callMeta.callerId === callMeta.customerUid
+          ? callMeta.callerPhotoUrl
+          : callMeta.receiverPhotoUrl) ||
         ''
-      : resolvedSource.driverPhotoUrl ||
-        (resolvedSource.callerId === resolvedSource.driverUid
-          ? resolvedSource.callerPhotoUrl
-          : resolvedSource.receiverPhotoUrl) ||
+      : callMeta.driverPhotoUrl ||
+        (callMeta.callerId === callMeta.driverUid
+          ? callMeta.callerPhotoUrl
+          : callMeta.receiverPhotoUrl) ||
         ''
     : '';
 
+  const orderCode = callMeta?.orderCode || 'MJ-0000';
   const opponentSubLabel =
     localRole === 'driver'
-      ? `Customer · Order ${resolvedSource?.orderCode || ''}`
-      : `Driver ID: ${liveOrder?.driverUid || incomingOrder?.driverUid || '-'} · ${
-          resolvedSource?.orderCode || ''
-        }`;
+      ? `Customer · Order ${orderCode}`
+      : `Driver · Order ${orderCode}`;
 
-  // 1. Incoming Call Banner / Modal (when receiving call and not yet in active VC screen)
-  if (!activeOrderId && incomingOrder) {
-    return (
+  // Brief non-blocking toast when call was cancelled before answer
+  if (callState === 'idle') {
+    if (!toastNotice || typeof document === 'undefined') return null;
+    return createPortal(
       <div
-        role="dialog"
-        aria-modal="true"
-        aria-label="Panggilan Video Call Masuk"
-        className="fixed inset-0 z-[130] bg-slate-950/85 backdrop-blur-sm flex items-center justify-center p-4"
+        role="status"
+        style={{ position: 'fixed', top: 16, right: 16, left: 16, zIndex: 9999 }}
+        className="max-w-md mx-auto bg-white border-2 border-teal-500 text-slate-900 rounded-2xl px-4 py-3 shadow-xl text-sm font-bold text-center"
       >
-        <div className="w-full max-w-sm bg-slate-900 border border-emerald-500/40 rounded-3xl p-6 text-white shadow-2xl space-y-6 text-center">
-          <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-emerald-500/20 border border-emerald-400/40 text-emerald-300 text-xs font-bold animate-pulse">
-            <PhoneIncoming className="w-3.5 h-3.5" />
-            <span>Video Call Masuk (Real-Time)</span>
-          </div>
-
-          <div className="flex flex-col items-center space-y-3">
-            {isSafeImageSrc(opponentPhoto) ? (
-              <img
-                src={opponentPhoto}
-                alt={opponentName}
-                className="w-24 h-24 rounded-full object-cover border-4 border-emerald-400 shadow-lg"
-              />
-            ) : (
-              <div className="w-24 h-24 rounded-full bg-teal-800 border-4 border-emerald-400 flex items-center justify-center shadow-lg">
-                <User className="w-11 h-11 text-emerald-200" />
-              </div>
-            )}
-            <div>
-              <h2 className="text-xl font-extrabold text-white">
-                {opponentName}
-              </h2>
-              <p className="text-xs text-slate-300 mt-1">{opponentSubLabel}</p>
-            </div>
-          </div>
-
-          <div className="grid grid-cols-2 gap-3 pt-2">
-            <button
-              type="button"
-              onClick={() => void handleRejectIncomingCall()}
-              className="min-h-[52px] px-4 py-3 rounded-2xl bg-rose-600 hover:bg-rose-700 text-white font-extrabold text-sm flex items-center justify-center gap-2 transition-colors"
-            >
-              <PhoneOff className="w-5 h-5" />
-              <span>Tolak</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => void handleAcceptIncomingCall()}
-              className="min-h-[52px] px-4 py-3 rounded-2xl bg-emerald-600 hover:bg-emerald-700 text-white font-extrabold text-sm flex items-center justify-center gap-2 transition-colors"
-            >
-              <Video className="w-5 h-5" />
-              <span>Terima VC</span>
-            </button>
-          </div>
-        </div>
-      </div>
+        {toastNotice}
+      </div>,
+      document.body
     );
   }
 
-  if (!activeOrderId) return null;
+  // 1. Incoming Call Overlay (Driver) — Fullscreen Portal, Bright, Non-scrollable
+  if (callState === 'incoming' && callMeta) {
+    return (
+      <IncomingCallOverlay
+        callerName={opponentName}
+        callerPhotoUrl={opponentPhoto}
+        orderCode={orderCode}
+        onAccept={() => void handleAcceptCall()}
+        onReject={() => void handleRejectCall()}
+      />
+    );
+  }
 
-  // 2. Fullscreen Active Video Call Screen
-  return (
+  // 2. Outgoing Call Screen (Customer while calling / ringing / rejected / no-answer notice)
+  if (
+    callRole === 'caller' &&
+    (callState === 'calling' ||
+      callState === 'ringing' ||
+      callState === 'rejected' ||
+      callState === 'cancelled' ||
+      callState === 'ended')
+  ) {
+    const isTerminal =
+      callState === 'rejected' ||
+      callState === 'cancelled' ||
+      callState === 'ended';
+    const outgoingStatus = isTerminal
+      ? noticeText ||
+        (callState === 'rejected'
+          ? 'Driver menolak panggilan'
+          : 'Panggilan berakhir')
+      : callState === 'calling'
+        ? 'Memanggil Driver...'
+        : 'Menunggu Driver mengangkat...';
+
+    return (
+      <OutgoingCallScreen
+        driverName={opponentName}
+        driverPhotoUrl={opponentPhoto}
+        orderCode={orderCode}
+        statusText={outgoingStatus}
+        isTerminalNotice={isTerminal}
+        localVideoRef={localVideoRef}
+        isCamOff={isCamOff}
+        mediaError={mediaError}
+        onCancel={() => void handleCancelCall()}
+      />
+    );
+  }
+
+  if (typeof document === 'undefined') return null;
+
+  // 3. Fullscreen Active Video Call Screen (Portal to document.body, Bright Placeholder until video frames arrive)
+  return createPortal(
     <div
       role="dialog"
       aria-modal="true"
       aria-label="Layar Video Call MUBA.JEK"
-      className="fixed inset-0 z-[130] bg-[#111] text-white flex flex-col justify-between overflow-hidden"
+      style={{
+        position: 'fixed',
+        inset: 0,
+        zIndex: 9999,
+        overflow: 'hidden',
+        touchAction: 'none',
+        background: hasRemoteVideoStream
+          ? '#0f172a'
+          : 'linear-gradient(165deg, #f0fdfa 0%, #e0f2fe 50%, #ffffff 100%)',
+      }}
+      className={`flex flex-col justify-between ${
+        hasRemoteVideoStream ? 'text-white' : 'text-slate-900'
+      }`}
     >
-      {/* Remote Video + Audio Background */}
-      <div className="relative flex-1 w-full h-full flex items-center justify-center bg-[#111]">
+      {/* Remote Video + Audio Layer */}
+      <div className="relative flex-1 w-full h-full flex items-center justify-center">
         <video
           id="remoteVideo"
           ref={remoteVideoRef}
@@ -1141,11 +1421,12 @@ export function OrderVideoCallModal({
             width: '100vw',
             height: '100dvh',
             objectFit: 'cover',
-            backgroundColor: '#111',
+            backgroundColor: 'transparent',
             transform: 'scale(1)',
             zIndex: 1,
+            opacity: hasRemoteVideoStream ? 1 : 0,
+            pointerEvents: 'none',
           }}
-          className="opacity-100"
         />
         <audio
           id="remoteAudio"
@@ -1155,94 +1436,109 @@ export function OrderVideoCallModal({
           className="hidden"
         />
 
-        {/* Opponent Info Card when remoteVideo.srcObject == null */}
+        {/* Bright Placeholder when remoteVideo has not delivered frames yet (NEVER pitch black) */}
         {!hasRemoteVideoStream && (
           <div className="absolute inset-0 z-10 flex flex-col items-center justify-center px-6 text-center pointer-events-none">
             {isSafeImageSrc(opponentPhoto) ? (
               <img
                 src={opponentPhoto}
                 alt={opponentName}
-                className="w-24 h-24 rounded-full object-cover border-4 border-teal-400 shadow-xl mb-4"
+                className="w-28 h-28 rounded-full object-cover border-4 border-teal-500 shadow-xl mb-4 bg-white"
               />
             ) : (
-              <div className="w-24 h-24 rounded-full bg-teal-900 border-4 border-teal-400 flex items-center justify-center shadow-xl mb-4">
-                <User className="w-11 h-11 text-teal-200" />
+              <div className="w-28 h-28 rounded-full bg-teal-100 border-4 border-teal-500 flex items-center justify-center shadow-xl mb-4">
+                <User className="w-14 h-14 text-teal-700" />
               </div>
             )}
-            <p className="text-xl font-extrabold text-white drop-shadow">
+            <p className="text-2xl font-black text-slate-900 leading-tight break-words whitespace-normal max-w-md">
               {opponentName}
             </p>
-            <p className="text-xs text-slate-300 mt-1 drop-shadow">
+            <p className="text-xs sm:text-sm font-bold text-slate-600 mt-1">
               {opponentSubLabel}
             </p>
-            <p className="mt-3 text-xs font-bold text-amber-300 bg-slate-950/75 px-3.5 py-1.5 rounded-full border border-amber-400/40">
-              {debugStage}
+            <p className="mt-3 text-xs sm:text-sm font-extrabold text-teal-900 bg-white/95 px-4 py-1.5 rounded-full border border-teal-300 shadow-xs">
+              {noticeText || debugStage}
             </p>
           </div>
         )}
 
-        {/* Top Bar: Opponent Name + Photo + Duration + Debug Status */}
-        <div className="absolute top-0 inset-x-0 z-20 p-4 bg-gradient-to-b from-slate-950/90 via-slate-950/55 to-transparent flex items-start justify-between gap-3">
-          <div className="flex items-center gap-3 min-w-0">
+        {/* Top Bar: Full Opponent Name (NO truncate) + Photo + Duration + Status */}
+        <div
+          className={`absolute top-0 inset-x-0 z-20 p-4 flex items-start justify-between gap-3 ${
+            hasRemoteVideoStream
+              ? 'bg-gradient-to-b from-slate-950/85 via-slate-950/45 to-transparent text-white'
+              : 'bg-white/85 border-b border-slate-200/80 text-slate-900'
+          }`}
+        >
+          <div className="flex items-center gap-3 min-w-0 flex-1">
             {isSafeImageSrc(opponentPhoto) ? (
               <img
                 src={opponentPhoto}
                 alt={opponentName}
-                className="w-11 h-11 rounded-full object-cover border-2 border-white/60 shrink-0"
+                className="w-11 h-11 rounded-full object-cover border-2 border-teal-400 shrink-0"
               />
             ) : (
-              <div className="w-11 h-11 rounded-full bg-teal-800 border-2 border-white/60 flex items-center justify-center shrink-0">
-                <User className="w-5 h-5 text-teal-100" />
+              <div className="w-11 h-11 rounded-full bg-teal-700 border-2 border-teal-300 flex items-center justify-center shrink-0">
+                <User className="w-5 h-5 text-white" />
               </div>
             )}
-            <div className="min-w-0">
-              <p className="text-sm sm:text-base font-extrabold text-white truncate">
+            <div className="min-w-0 flex-1">
+              <p className="text-sm sm:text-base font-extrabold leading-snug break-words whitespace-normal">
                 {opponentName}
               </p>
-              <p className="text-[11px] text-slate-300 truncate">
+              <p
+                className={`text-[11px] font-semibold leading-tight break-words whitespace-normal ${
+                  hasRemoteVideoStream ? 'text-slate-200' : 'text-slate-600'
+                }`}
+              >
                 {opponentSubLabel}
               </p>
             </div>
           </div>
 
           <div className="flex flex-col items-end gap-1.5 shrink-0">
-            <span className="font-mono text-sm font-extrabold tabular-nums bg-slate-900/90 border border-white/20 px-3 py-1 rounded-full">
+            <span
+              className={`font-mono text-sm font-extrabold tabular-nums px-3 py-1 rounded-full border ${
+                hasRemoteVideoStream
+                  ? 'bg-slate-900/90 border-white/25 text-white'
+                  : 'bg-white border-slate-300 text-slate-900'
+              }`}
+            >
               {formatCallDuration(durationSec)}
             </span>
-            <div className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-slate-900/90 border border-white/15 text-[11px] font-bold">
+            <div
+              className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full border text-[11px] font-bold ${
+                hasRemoteVideoStream
+                  ? 'bg-slate-900/90 border-white/20 text-white'
+                  : 'bg-white border-slate-300 text-slate-800'
+              }`}
+            >
               <Wifi
                 className={`w-3 h-3 ${
-                  debugStage === 'Tersambung' ||
-                  debugStage === 'Tersambung - Audio + Video'
-                    ? 'text-emerald-400'
-                    : debugStage === 'Ditolak' || debugStage === 'Selesai'
-                      ? 'text-rose-400'
-                      : 'text-amber-400'
+                  debugStage === 'Tersambung'
+                    ? 'text-emerald-500'
+                    : debugStage === 'Ditolak' ||
+                        debugStage === 'Dibatalkan' ||
+                        debugStage === 'Selesai' ||
+                        debugStage === 'Gagal tersambung, coba lagi'
+                      ? 'text-rose-500'
+                      : 'text-amber-500'
                 }`}
               />
               <span>{debugStage}</span>
               {turnActive && debugStage !== 'Selesai' && (
-                <span className="text-[10px] text-emerald-300">· TURN</span>
-              )}
-              {retryAttempt > 0 && !isConnected && (
-                <span className="inline-flex items-center gap-0.5 text-[10px] text-amber-300">
-                  <RefreshCw className="w-2.5 h-2.5 animate-spin" />
-                  <span>#{retryAttempt}</span>
+                <span className="text-[10px] text-emerald-500 font-extrabold">
+                  · TURN
                 </span>
               )}
             </div>
-            {isConnected && (
-              <span className="px-2.5 py-0.5 rounded-full bg-emerald-950/90 border border-emerald-400/50 text-emerald-300 text-[10px] font-extrabold">
-                HD 720p - Video Lawan
-              </span>
-            )}
           </div>
         </div>
 
         {/* Local Self-Preview (PiP) */}
         <div
           style={{ width: '110px', height: '160px', borderRadius: '16px' }}
-          className="absolute bottom-24 right-4 z-20 overflow-hidden border-2 border-white/40 bg-slate-800 shadow-2xl"
+          className="absolute bottom-24 right-4 z-20 overflow-hidden border-2 border-teal-400 bg-slate-100 shadow-2xl"
         >
           <video
             id="localVideo"
@@ -1256,7 +1552,7 @@ export function OrderVideoCallModal({
             }`}
           />
           {isCamOff && (
-            <div className="w-full h-full flex flex-col items-center justify-center text-slate-400 text-[11px] gap-1">
+            <div className="w-full h-full flex flex-col items-center justify-center text-slate-600 text-[11px] font-semibold gap-1">
               <VideoOff className="w-5 h-5" />
               <span>Kamera Mati</span>
             </div>
@@ -1265,18 +1561,18 @@ export function OrderVideoCallModal({
 
         {/* Media Permission / Warning Banner */}
         {mediaError && (
-          <div className="absolute bottom-24 left-4 right-36 sm:right-44 z-20 bg-amber-950/90 border border-amber-400/50 text-amber-100 rounded-xl px-3 py-2 text-xs font-semibold">
+          <div className="absolute bottom-24 left-4 right-36 sm:right-44 z-20 bg-amber-50 border border-amber-300 text-amber-950 rounded-xl px-3 py-2 text-xs font-semibold shadow-md">
             {mediaError}
           </div>
         )}
       </div>
 
       {/* Bottom Control Bar: Matikan Mic, Matikan Kamera, Tutup Panggilan */}
-      <div className="relative z-20 bg-slate-950 border-t border-white/10 px-4 py-4 pb-6 flex items-center justify-center gap-3 sm:gap-5">
+      <div className="relative z-20 bg-slate-900/95 border-t border-white/15 px-4 py-4 pb-6 flex items-center justify-center gap-3 sm:gap-5 text-white">
         <button
           type="button"
           onClick={handleToggleMic}
-          className={`min-h-[52px] px-4 py-2.5 rounded-2xl font-bold text-xs sm:text-sm flex items-center gap-2 transition-colors ${
+          className={`min-h-[52px] px-4 py-2.5 rounded-2xl font-bold text-xs sm:text-sm flex items-center gap-2 transition-colors cursor-pointer ${
             isMicMuted
               ? 'bg-amber-600 hover:bg-amber-700 text-white'
               : 'bg-slate-800 hover:bg-slate-700 text-white border border-white/15'
@@ -1293,7 +1589,7 @@ export function OrderVideoCallModal({
         <button
           type="button"
           onClick={handleToggleCamera}
-          className={`min-h-[52px] px-4 py-2.5 rounded-2xl font-bold text-xs sm:text-sm flex items-center gap-2 transition-colors ${
+          className={`min-h-[52px] px-4 py-2.5 rounded-2xl font-bold text-xs sm:text-sm flex items-center gap-2 transition-colors cursor-pointer ${
             isCamOff
               ? 'bg-amber-600 hover:bg-amber-700 text-white'
               : 'bg-slate-800 hover:bg-slate-700 text-white border border-white/15'
@@ -1310,12 +1606,13 @@ export function OrderVideoCallModal({
         <button
           type="button"
           onClick={() => void handleHangup()}
-          className="min-h-[52px] px-5 py-2.5 rounded-2xl bg-rose-600 hover:bg-rose-700 text-white font-extrabold text-xs sm:text-sm flex items-center gap-2 shadow-lg transition-colors"
+          className="min-h-[52px] px-5 py-2.5 rounded-2xl bg-rose-600 hover:bg-rose-700 text-white font-extrabold text-xs sm:text-sm flex items-center gap-2 shadow-lg transition-colors cursor-pointer"
         >
           <PhoneOff className="w-4 h-4 shrink-0" />
           <span>Tutup Panggilan</span>
         </button>
       </div>
-    </div>
+    </div>,
+    document.body
   );
 }

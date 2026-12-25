@@ -9,13 +9,26 @@ import {
   updateDoc,
 } from 'firebase/firestore';
 import { auth, db } from '../firebase';
-import type { Order, VcStatus } from '../types/order';
+import type { Order } from '../types/order';
+
+export type VcRealtimeStatus =
+  | 'memanggil'
+  | 'accepted'
+  | 'tersambung'
+  | 'rejected'
+  | 'ditolak'
+  | 'cancelled'
+  | 'ended'
+  | 'selesai';
 
 export type VcDebugStage =
   | 'Menunggu lawan...'
-  | 'Menghubungi TURN...'
+  | 'Menghubungi...'
+  | 'Menyambungkan...'
   | 'Tersambung'
   | 'Ditolak'
+  | 'Dibatalkan'
+  | 'Gagal tersambung, coba lagi'
   | 'Selesai';
 
 export interface VcSdpPayload {
@@ -61,7 +74,7 @@ export interface LiveOrderVcSnapshot {
   driverPhone: string;
   customerPhotoUrl: string;
   driverPhotoUrl: string;
-  vcStatus?: VcStatus;
+  vcStatus?: VcRealtimeStatus;
   vcStartedAt?: string;
   vcEndedAt?: string;
   vcCallId?: string;
@@ -123,11 +136,15 @@ function sanitizePhotoUrl(raw: unknown): string {
   return '';
 }
 
-function normalizeVcStatus(raw: unknown): VcStatus | undefined {
+function normalizeVcStatus(raw: unknown): VcRealtimeStatus | undefined {
   if (
     raw === 'memanggil' ||
+    raw === 'accepted' ||
     raw === 'tersambung' ||
+    raw === 'rejected' ||
     raw === 'ditolak' ||
+    raw === 'cancelled' ||
+    raw === 'ended' ||
     raw === 'selesai'
   ) {
     return raw;
@@ -509,6 +526,16 @@ export function subscribeVcCandidates(
   );
 }
 
+export async function acceptOrderVideoCallInFirestore(
+  orderIdRaw: string
+): Promise<void> {
+  const orderId = sanitizeId(orderIdRaw);
+  await updateDoc(doc(db, 'orders', orderId), {
+    vcStatus: 'accepted',
+    updatedAt: serverTimestamp(),
+  });
+}
+
 export async function markOrderVideoCallConnectedInFirestore(
   orderIdRaw: string
 ): Promise<void> {
@@ -524,7 +551,18 @@ export async function rejectOrderVideoCallInFirestore(
 ): Promise<void> {
   const orderId = sanitizeId(orderIdRaw);
   await updateDoc(doc(db, 'orders', orderId), {
-    vcStatus: 'ditolak',
+    vcStatus: 'rejected',
+    vcEndedAt: new Date().toISOString(),
+    updatedAt: serverTimestamp(),
+  });
+}
+
+export async function cancelOrderVideoCallInFirestore(
+  orderIdRaw: string
+): Promise<void> {
+  const orderId = sanitizeId(orderIdRaw);
+  await updateDoc(doc(db, 'orders', orderId), {
+    vcStatus: 'cancelled',
     vcEndedAt: new Date().toISOString(),
     updatedAt: serverTimestamp(),
   });
@@ -535,7 +573,7 @@ export async function endOrderVideoCallInFirestore(
 ): Promise<void> {
   const orderId = sanitizeId(orderIdRaw);
   await updateDoc(doc(db, 'orders', orderId), {
-    vcStatus: 'selesai',
+    vcStatus: 'ended',
     vcEndedAt: new Date().toISOString(),
     updatedAt: serverTimestamp(),
   });
@@ -544,6 +582,7 @@ export async function endOrderVideoCallInFirestore(
 export function createVcPeerConnection(): RTCPeerConnection {
   return new RTCPeerConnection({
     iceServers: DEFAULT_WEBRTC_ICE_SERVERS,
+    iceTransportPolicy: 'all',
     iceCandidatePoolSize: 10,
     bundlePolicy: 'max-bundle',
     rtcpMuxPolicy: 'require',
